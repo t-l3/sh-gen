@@ -1,26 +1,28 @@
-// sh-gen scans source/script files for @shgen annotations and generates
-// a bash completion script from the discovered CLI structure.
+// sh-gen scans source/script files or directories for @shgen annotations and
+// generates a bash completion script from the discovered CLI structure.
 //
 // Usage:
 //
-//	sh-gen [flags] <file> [file...]
+//	sh-gen [flags] <path> [path...]
 //
 // Flags:
 //
 //	-o, --output  <file>   Write output to <file> instead of stdout.
-//	-i, --install          Install output to ~/.config/t-l3/sh-gen/{[name].comp.sh,[name].lazycomp.sh}.
+//	-i, --install          Install output to ~/.config/t-l3/sh-gen/{sh-gen.runtime.sh,[name].comp.sh,[name].lazycomp.sh}.
 //	-n, --name    <name>   Override the program name used in the completion script.
 //	-g, --grouped          Prefix command and argument groups with semantic labels.
+//	-l, --legend           Print only the top-level help legend to stdout (or --output).
 //	-q, --quiet            Do not print top-level legend output to stderr after generation.
 //	-s, --silent           Suppress all non-error output (both script and legend output).
 //	-h, --help             Show this help message.
 //
-// @shgen module                                                          sh-gen  Scans source files for @shgen annotations and generates bash completion scripts
-// @shgen argument parent=sh-gen position=1 repeatable=true complete=file input   Input file(s) to scan for @shgen annotations
+// @shgen module                                                          sh-gen  Scans source files or directories for @shgen annotations and generates bash completion scripts
+// @shgen argument parent=sh-gen position=1 repeatable=true complete=file input   Input file(s) or directory(ies) to scan for @shgen annotations
 // @shgen argument parent=sh-gen complete=file alternate=-o             --output  Write completion output to a file instead of stdout
-// @shgen argument parent=sh-gen               alternate=-i             --install Store completion output in ~/.config/t-l3/sh-gen/{[name].comp.sh,[name].lazycomp.sh}
+// @shgen argument parent=sh-gen               alternate=-i             --install Store completion output in ~/.config/t-l3/sh-gen/{sh-gen.runtime.sh,[name].comp.sh,[name].lazycomp.sh}
 // @shgen argument parent=sh-gen complete=none alternate=-n             --name    Override the program name used in the generated completion script
 // @shgen argument parent=sh-gen               alternate=-g             --grouped Group completion output into completion types
+// @shgen argument parent=sh-gen               alternate=-l             --legend  Print only the top-level help legend to stdout
 // @shgen argument parent=sh-gen               alternate=-q             --quiet   Suppress top-level legend output to stderr
 // @shgen argument parent=sh-gen               alternate=-s             --silent  Suppress all non-error output (script + top-level legend)
 package main
@@ -29,15 +31,16 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/t-l3/sh-gen/internal/annotation"
 	"github.com/t-l3/sh-gen/internal/generator"
-	"github.com/t-l3/sh-gen/internal/model"
 )
 
 func main() {
@@ -53,55 +56,42 @@ func run() error {
 		shouldInstall  bool
 		overrideName   string
 		semanticGroups bool
+		legendOnly     bool
 		quiet          bool
 		silent         bool
 	)
 
 	flag.StringVar(&outputFile, "output", "", "Write output to `file` instead of stdout")
-	flag.StringVar(&outputFile, "o", outputFile, "See -output `file`")
-	flag.BoolVar(&shouldInstall, "install", false, "Install output to ~/.config/t-l3/sh-gen/{[name].comp.sh,[name].lazycomp.sh}")
+	flag.StringVar(&outputFile, "o", outputFile, "See --output `file`")
+	flag.BoolVar(&shouldInstall, "install", false, "Install output to ~/.config/t-l3/sh-gen/{sh-gen.runtime.sh,[name].comp.sh,[name].lazycomp.sh}")
 	flag.BoolVar(&shouldInstall, "i", shouldInstall, "See --install")
 	flag.StringVar(&overrideName, "name", "", "Override the program `name` used in the completion script")
 	flag.StringVar(&overrideName, "n", overrideName, "See --name `name`")
 	flag.BoolVar(&semanticGroups, "grouped", false, "Group completion output into completion types")
 	flag.BoolVar(&semanticGroups, "g", semanticGroups, "See --grouped")
+	flag.BoolVar(&legendOnly, "legend", false, "Print only the top-level help legend to stdout (or --output)")
+	flag.BoolVar(&legendOnly, "l", legendOnly, "See --legend")
 	flag.BoolVar(&quiet, "quiet", false, "Suppress top-level legend output to stderr")
 	flag.BoolVar(&quiet, "q", quiet, "See --quiet")
 	flag.BoolVar(&silent, "silent", false, "Suppress all non-error output (script + top-level legend)")
 	flag.BoolVar(&silent, "s", silent, "See --silent")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: sh-gen [flags] <file> [file...]\n\n")
-		fmt.Fprintf(os.Stderr, "Scans files for @shgen annotations and generates a bash completion script.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: sh-gen [flags] <path> [path...]\n\n")
+		fmt.Fprintf(os.Stderr, "Scans files or directories for @shgen annotations and generates a bash completion script.\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
-	files := flag.Args()
-	if len(files) == 0 {
+	inputs := flag.Args()
+	if len(inputs) == 0 {
 		flag.Usage()
 		return fmt.Errorf("at least one input file is required")
 	}
 
-	// Scan all input files for annotations.
-	var allAnnotations []annotation.Annotation
-	for _, path := range files {
-		f, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf("opening %s: %w", path, err)
-		}
-		anns, err := annotation.Scan(f, path)
-		f.Close()
-		if err != nil {
-			return fmt.Errorf("scanning %s: %w", path, err)
-		}
-		allAnnotations = append(allAnnotations, anns...)
-	}
-
-	// Build the completion model.
-	tree, err := model.Build(allAnnotations)
+	allAnnotations, err := scanInputs(inputs)
 	if err != nil {
-		return fmt.Errorf("building model: %w", err)
+		return err
 	}
 
 	// Determine output writer.
@@ -115,13 +105,40 @@ func run() error {
 		out = f
 	}
 
-	// Generate the bash completion script.
-	opts := generator.Options{
+	// Legend-only mode: render the top-level help legend directly to out.
+	if legendOnly {
+		var standalone bytes.Buffer
+		res, err := generator.Generate(&standalone, allAnnotations, generator.Options{
+			ProgramName:       overrideName,
+			UseSemanticGroups: semanticGroups,
+			RuntimeMode:       generator.RuntimeEmbed,
+		})
+		if err != nil {
+			return fmt.Errorf("generating completion script: %w", err)
+		}
+		if !silent {
+			if err := printTopLevelLegend(out, standalone.String(), res); err != nil {
+				return fmt.Errorf("printing top-level legend: %w", err)
+			}
+		}
+		return nil
+	}
+
+	// When printing to stdout and the shared runtime engine is already loaded
+	// in the parent bash shell, omit re-printing the engine. Files written via
+	// --output always embed the runtime so they remain standalone.
+	runtimeMode := generator.RuntimeEmbed
+	if outputFile == "" && isEngineLoadedInParentShell() {
+		runtimeMode = generator.RuntimeOmit
+	}
+
+	var generated bytes.Buffer
+	res, err := generator.Generate(&generated, allAnnotations, generator.Options{
 		ProgramName:       overrideName,
 		UseSemanticGroups: semanticGroups,
-	}
-	var generated bytes.Buffer
-	if err := generator.Generate(&generated, tree, opts); err != nil {
+		RuntimeMode:       runtimeMode,
+	})
+	if err != nil {
 		return fmt.Errorf("generating completion script: %w", err)
 	}
 
@@ -132,13 +149,30 @@ func run() error {
 	}
 
 	if shouldInstall {
-		if err := storeGeneratedScript(generated.String()); err != nil {
+		if err := installCompletion(allAnnotations, generator.Options{
+			ProgramName:       overrideName,
+			UseSemanticGroups: semanticGroups,
+		}); err != nil {
 			return fmt.Errorf("storing generated completion script: %w", err)
 		}
 	}
 
 	if !silent && !quiet {
-		if err := printTopLevelLegend(os.Stderr, generated.String()); err != nil {
+		// Legend generation runs in a fresh child bash shell, so ensure the
+		// script it sources includes the runtime engine even if stdout omitted it.
+		legendScript := generated.String()
+		if runtimeMode != generator.RuntimeEmbed {
+			var standalone bytes.Buffer
+			if _, err := generator.Generate(&standalone, allAnnotations, generator.Options{
+				ProgramName:       overrideName,
+				UseSemanticGroups: semanticGroups,
+				RuntimeMode:       generator.RuntimeEmbed,
+			}); err != nil {
+				return fmt.Errorf("generating legend completion script: %w", err)
+			}
+			legendScript = standalone.String()
+		}
+		if err := printTopLevelLegend(os.Stderr, legendScript, res); err != nil {
 			return fmt.Errorf("printing top-level legend: %w", err)
 		}
 	}
@@ -146,14 +180,91 @@ func run() error {
 	return nil
 }
 
-var completeBindingRE = regexp.MustCompile(`(?m)^complete -F ([^[:space:]]+) ([^[:space:]]+)\s*$`)
+func isEngineLoadedInParentShell() bool {
+	loadedPID := strings.TrimSpace(os.Getenv("_shgen_engine_loaded"))
+	return loadedPID != "" && loadedPID == strconv.Itoa(os.Getppid())
+}
 
-func storeGeneratedScript(script string) error {
-	completionFunc, program, err := discoverCompletionBinding(script)
-	if err != nil {
-		return err
+func scanInputs(paths []string) ([]annotation.Annotation, error) {
+	var all []annotation.Annotation
+	for _, root := range paths {
+		info, err := os.Stat(root)
+		if err != nil {
+			return nil, fmt.Errorf("opening %s: %w", root, err)
+		}
+		if !info.IsDir() {
+			anns, err := scanFile(root)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, anns...)
+			continue
+		}
+
+		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if p != root {
+					name := d.Name()
+					if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			binary, err := isBinaryFile(p)
+			if err != nil || binary {
+				return err
+			}
+			anns, err := scanFile(p)
+			if err != nil {
+				return err
+			}
+			all = append(all, anns...)
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("scanning directory %s: %w", root, err)
+		}
 	}
+	return all, nil
+}
 
+func scanFile(path string) ([]annotation.Annotation, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path, err)
+	}
+	defer f.Close()
+
+	anns, err := annotation.Scan(f, path)
+	if err != nil {
+		return nil, fmt.Errorf("scanning %s: %w", path, err)
+	}
+	return anns, nil
+}
+
+func isBinaryFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	var buf [512]byte
+	n, err := f.Read(buf[:])
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	return bytes.IndexByte(buf[:n], 0) >= 0, nil
+}
+
+func installCompletion(annotations []annotation.Annotation, opts generator.Options) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("resolving user home directory: %w", err)
@@ -164,13 +275,27 @@ func storeGeneratedScript(script string) error {
 		return fmt.Errorf("creating store directory %s: %w", storeDir, err)
 	}
 
-	storePath := filepath.Join(storeDir, program+".comp.sh")
-	if err := os.WriteFile(storePath, []byte(script), 0o644); err != nil {
+	runtimePath := filepath.Join(storeDir, "sh-gen.runtime.sh")
+	if err := os.WriteFile(runtimePath, []byte(generator.RuntimeScript()), 0o644); err != nil {
+		return fmt.Errorf("writing shared runtime file %s: %w", runtimePath, err)
+	}
+
+	opts.RuntimeMode = generator.RuntimeSource
+	opts.RuntimePath = runtimePath
+
+	var script bytes.Buffer
+	res, err := generator.Generate(&script, annotations, opts)
+	if err != nil {
+		return fmt.Errorf("generating install completion script: %w", err)
+	}
+
+	storePath := filepath.Join(storeDir, res.ProgramName+".comp.sh")
+	if err := os.WriteFile(storePath, script.Bytes(), 0o644); err != nil {
 		return fmt.Errorf("writing store file %s: %w", storePath, err)
 	}
 
-	lazyPath := filepath.Join(storeDir, program+".lazycomp.sh")
-	lazyScript := buildLazyCompletionScript(program, completionFunc, storePath)
+	lazyPath := filepath.Join(storeDir, res.ProgramName+".lazycomp.sh")
+	lazyScript := buildLazyCompletionScript(res.ProgramName, res.CompletionFunc, storePath)
 	if err := os.WriteFile(lazyPath, []byte(lazyScript), 0o644); err != nil {
 		return fmt.Errorf("writing lazy store file %s: %w", lazyPath, err)
 	}
@@ -178,15 +303,7 @@ func storeGeneratedScript(script string) error {
 	return nil
 }
 
-func discoverCompletionBinding(script string) (completionFunc string, program string, err error) {
-	match := completeBindingRE.FindStringSubmatch(script)
-	if len(match) != 3 {
-		return "", "", fmt.Errorf("could not discover completion binding in generated script")
-	}
-	return match[1], match[2], nil
-}
-
-func buildLazyCompletionScript(program string, completionFunc string, completionPath string) string {
+func buildLazyCompletionScript(program, completionFunc, completionPath string) string {
 	lazyCompletionFunc := completionFunc + "_lazy"
 	return fmt.Sprintf(`%s() {
 	if ! declare -F %s >/dev/null; then
@@ -198,13 +315,10 @@ complete -F %s %s
 `, lazyCompletionFunc, completionFunc, completionPath, completionFunc, lazyCompletionFunc, program)
 }
 
-func printTopLevelLegend(dst *os.File, script string) error {
-	match := completeBindingRE.FindStringSubmatch(script)
-	if len(match) != 3 {
-		return fmt.Errorf("could not discover completion binding in generated script")
+func printTopLevelLegend(dst io.Writer, script string, res generator.Result) error {
+	if res.CompletionFunc == "" || res.ProgramName == "" {
+		return fmt.Errorf("missing completion binding metadata")
 	}
-	completionFunc := match[1]
-	program := match[2]
 
 	tmp, err := os.CreateTemp("", "sh-gen-completion-*.bash")
 	if err != nil {
@@ -221,46 +335,18 @@ func printTopLevelLegend(dst *os.File, script string) error {
 		return fmt.Errorf("closing temporary completion file: %w", err)
 	}
 
-	legendCommand := fmt.Sprintf(`_get_comp_words_by_ref() {
-	. $HOME/.bashrc &> /dev/null
-	local OPTIND opt no
-	while getopts "n:" opt; do
-		case "$opt" in
-			n) no="$OPTARG" ;;
-		esac
-	done
-	shift $((OPTIND-1))
-
-	local _cur_ref=$1
-	local _prev_ref=$2
-	local _words_ref=$3
-	local _cword_ref=$4
-
-	local _cur _prev
-	_cur="${COMP_WORDS[COMP_CWORD]}"
-	if (( COMP_CWORD > 0 )); then
-		_prev="${COMP_WORDS[COMP_CWORD-1]}"
-	else
-		_prev=""
-	fi
-
-	eval "$_cur_ref=\"\$_cur\""
-	eval "$_prev_ref=\"\$_prev\""
-	eval "$_words_ref=(\"\${COMP_WORDS[@]}\")"
-	eval "$_cword_ref=\$COMP_CWORD"
-}
-source %q
-COMP_LINE=%q
-COMP_POINT=${#COMP_LINE}
-COMP_WORDS=(%q "")
-COMP_CWORD=1
-COMPREPLY=()
-%s`, tmpPath, program+" ", program, completionFunc)
-
-	cmd := exec.Command("bash", "-lc", legendCommand)
-	legendOutput, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("executing generated completion function: %w: %s", err, strings.TrimSpace(string(legendOutput)))
+	// First try with ~/.bashrc loaded at top-level scope so masqueraded external
+	// completions (e.g. kubectl) are discovered. If ~/.bashrc exits early or
+	// fails in non-interactive shells, fall back to a clean shell without it.
+	legendOutput, err := execLegendBash(tmpPath, res, true)
+	if err != nil || len(legendOutput) == 0 {
+		cleanOutput, cleanErr := execLegendBash(tmpPath, res, false)
+		if cleanErr == nil && len(cleanOutput) > 0 {
+			legendOutput = cleanOutput
+			err = nil
+		} else if err != nil {
+			return fmt.Errorf("executing generated completion function: %w: %s", err, strings.TrimSpace(string(legendOutput)))
+		}
 	}
 
 	if len(legendOutput) == 0 {
@@ -268,7 +354,50 @@ COMPREPLY=()
 	}
 
 	if _, err := dst.Write(legendOutput); err != nil {
-		return fmt.Errorf("writing legend to stderr: %w", err)
+		return fmt.Errorf("writing legend output: %w", err)
 	}
 	return nil
+}
+
+func execLegendBash(scriptPath string, res generator.Result, loadBashrc bool) ([]byte, error) {
+	var rcBlock string
+	if loadBashrc {
+		rcBlock = `if [[ -r "$HOME/.bashrc" ]]; then
+	. "$HOME/.bashrc" &>/dev/null || true
+fi
+set +euo pipefail 2>/dev/null || set +eu
+`
+	}
+
+	legendCommand := fmt.Sprintf(`%sif ! declare -F _get_comp_words_by_ref >/dev/null; then
+	_get_comp_words_by_ref() {
+		local OPTIND=1 opt no
+		while getopts "n:" opt; do
+			case "$opt" in
+				n) no="$OPTARG" ;;
+			esac
+		done
+		shift $((OPTIND-1))
+
+		local _cur_ref=$1 _prev_ref=$2 _words_ref=$3 _cword_ref=$4
+		local _cur="${COMP_WORDS[COMP_CWORD]}" _prev=""
+		(( COMP_CWORD > 0 )) && _prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+		eval "$_cur_ref=\"\$_cur\""
+		eval "$_prev_ref=\"\$_prev\""
+		eval "$_words_ref=(\"\${COMP_WORDS[@]}\")"
+		eval "$_cword_ref=\$COMP_CWORD"
+	}
+fi
+unset -f _shgen_complete
+source %q
+COMP_LINE=%q
+COMP_POINT=${#COMP_LINE}
+COMP_WORDS=(%q "")
+COMP_CWORD=1
+COMPREPLY=()
+_SHGEN_LEGEND_ONLY=1 %s`, rcBlock, scriptPath, res.ProgramName+" ", res.ProgramName, res.CompletionFunc)
+
+	cmd := exec.Command("bash", "--norc", "--noprofile", "-c", legendCommand)
+	return cmd.Output()
 }

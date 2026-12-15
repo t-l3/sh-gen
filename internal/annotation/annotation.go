@@ -1,13 +1,15 @@
-// The annotation package provides scanning and parsing of shgen annotations
-// from source and script files.
+// Package annotation scans source and script files for @shgen annotations.
 //
-// Annotation syntax (each annotation is an end-of-line token beginning with @shgen):
-//   - module     ?parent=[parent] ?complete=[mode]                          [name] [description]
-//   - command    ?parent=[parent] ?complete=[mode]                          [name] [description]
-//   - argument   ?parent=[parent] ?complete=[mode] ?alternate=[name] ?position=[index] ?repeatable=[true|false] [name] [description]
-//   - wildcard   ?parent=[parent] ?complete=[validation] ?masquerade=[command]
-//   - validation [name] [script]
-//   - external   [script]
+// Supported annotations (each starts with @shgen on any line; trailing '\'
+// continues an annotation onto the following line):
+//   - module     [parent=P] [complete=M]                                              <name> [description]
+//   - command    [parent=P] [complete=M]                                              <name> [description]
+//   - argument   [parent=P] [complete=M] [alternate=A] [position=N] [repeatable=bool] <name> [description]
+//   - wildcard   [parent=P] [complete=V] [masquerade=CMD]
+//   - validation [option=nospace]                                                     <name> <script>
+//   - external                                                                        <script>
+//
+// Option keys may optionally carry a leading '?' (e.g. ?parent=foo).
 package annotation
 
 import (
@@ -17,9 +19,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
-// Kind identifies the type of a parsed annotation.
+// Kind identifies the type of a parsed @shgen annotation.
 type Kind string
 
 const (
@@ -31,91 +34,77 @@ const (
 	KindWildcard   Kind = "wildcard"
 )
 
-// Annotation represents a single parsed @shgen annotation.
+// Annotation represents a single parsed @shgen directive.
 type Annotation struct {
-	Kind Kind
-
-	// Module / Command / Argument fields
-	Parent      string // optional ?parent=[parent]
-	Name        string // required name token
-	Description string // remainder of text after name
-
-	// Module-specific
-	ModuleComplete string // optional ?complete=[validation]
-
-	// Command-specific
-	CommandComplete string // optional ?complete=[validation]
-
-	// Argument-specific
-	Alternate string // optional ?alternate=[name]
-	Validate  string // optional ?validate=[validation]
-	Complete  string // optional ?complete=[file|none|<validation-name>]
-	Position  int    // optional ?position=[index] (1-based positional argument index)
-	Repeatable bool  // optional ?repeatable=[true|false], default false
-
-	// Validation-specific
-	ValidationName    string // name for validation block
-	ValidationScript  string // script body for validation block
-	ValidationNoSpace bool   // optional ?option=nospace
-
-	// External-specific
-	ExternalScript string // script body for external block
-
-	// Wildcard-specific
-	WildcardComplete   string // validation function name for wildcard completions
-	WildcardMasquerade string // command to masquerade as when calling wildcard completion
+	Kind        Kind
+	Name        string // module, command, argument, or validation name
+	Parent      string // optional parent= (supports bare names or path/qualified names)
+	Description string // human-readable description (module, command, argument)
+	Complete    string // optional complete= (or legacy validate=): "file", "none", or validation name
+	Alternate   string // optional alternate= (short/alternate flag name)
+	Position    int    // optional position= (1-based positional argument index)
+	Repeatable  bool   // optional repeatable= (argument; default false)
+	NoSpace     bool   // optional option=nospace (validation)
+	Masquerade  string // optional masquerade= (wildcard)
+	Script      string // shell script body (validation or external; may be multi-line)
+	Source      string // source filename passed to Scan
+	Line        int    // 1-based starting line number in Source
 }
 
-// annotationRe matches any end-of-line @shgen ... text (preceded by optional whitespace/comment chars).
-var annotationRe = regexp.MustCompile(`@shgen\s+(.+)$`)
+var (
+	annotationRe = regexp.MustCompile(`^(.*?)@shgen\s+(.+)$`)
+	optRegexes   = map[string]*regexp.Regexp{
+		"parent":     optRe("parent"),
+		"complete":   optRe("complete"),
+		"validate":   optRe("validate"),
+		"alternate":  optRe("alternate"),
+		"position":   optRe("position"),
+		"repeatable": optRe("repeatable"),
+		"masquerade": optRe("masquerade"),
+	}
+	commentPrefixes = []string{"//", "/*", "--", "#", "*", ";"}
+)
 
-// parentRe matches parent=[value] (no spaces in value).
-var parentRe = regexp.MustCompile(`\??parent=(\S+)`)
+func optRe(key string) *regexp.Regexp {
+	return regexp.MustCompile(`(?:^|\s)\??` + key + `=(\S+)`)
+}
 
-// alternateRe matches alternate=[value] (no spaces in value).
-var alternateRe = regexp.MustCompile(`\??alternate=(\S+)`)
-
-// validateRe matches validate=[value] (no spaces in value).
-var validateRe = regexp.MustCompile(`\??validate=(\S+)`)
-
-// completeRe matches complete=[value] (no spaces in value).
-// Built-in values: "file" (filename completion), "none" (no suggestions).
-// Any other value is treated as a validation function name.
-var completeRe = regexp.MustCompile(`\??complete=(\S+)`)
-
-// optionRe matches option=[value] (no spaces in value).
-var optionRe = regexp.MustCompile(`\??option=(\S+)`)
-
-// positionRe matches position=[value] (1-based positional argument index).
-var positionRe = regexp.MustCompile(`\??position=(\d+)`)
-
-// repeatableRe matches repeatable=[true|false].
-var repeatableRe = regexp.MustCompile(`\??repeatable=(\S+)`)
-
-// masqueradeRe matches masquerade=[value] (no spaces in value).
-var masqueradeRe = regexp.MustCompile(`\??masquerade=(\S+)`)
-
-// Scan reads r line by line and returns all parsed Annotations found.
-// Lines containing @shgen with an unrecognised kind are silently skipped,
-// allowing @shgen to appear freely in documentation without causing errors.
-// sourceName is used only for error messages.
+// Scan reads r line by line and returns all valid @shgen annotations found.
+// Trailing '\' joins continuation lines (stripping a matching leading comment
+// prefix on continued lines). Lines with an unrecognised kind or invalid syntax
+// are silently skipped so @shgen may appear freely in docs or string literals.
 func Scan(r io.Reader, sourceName string) ([]Annotation, error) {
 	var annotations []Annotation
 	scanner := bufio.NewScanner(r)
 	lineNum := 0
+
 	for scanner.Scan() {
 		lineNum++
-		line := scanner.Text()
-		m := annotationRe.FindStringSubmatch(line)
+		m := annotationRe.FindStringSubmatch(scanner.Text())
 		if m == nil {
 			continue
 		}
-		ann, err := parse(m[1])
+
+		startLine := lineNum
+		prefix := detectCommentPrefix(m[1])
+		body, continued := stripContinuation(m[2])
+		lines := []string{body}
+
+		for continued && scanner.Scan() {
+			lineNum++
+			cont := stripCommentPrefix(scanner.Text(), prefix)
+			var part string
+			part, continued = stripContinuation(cont)
+			lines = append(lines, part)
+		}
+
+		raw := strings.Join(lines, "\n")
+		ann, err := parse(raw)
 		if err != nil {
-			// Skip unrecognised / malformed annotations rather than aborting;
-			// source files may contain @shgen in doc comments or string literals.
 			continue
 		}
+		ann.Source = sourceName
+		ann.Line = startLine
 		annotations = append(annotations, ann)
 	}
 	if err := scanner.Err(); err != nil {
@@ -124,218 +113,174 @@ func Scan(r io.Reader, sourceName string) ([]Annotation, error) {
 	return annotations, nil
 }
 
-// parse parses the text after "@shgen " into an Annotation.
-// Returns an error for unrecognised kinds or structurally invalid annotations.
+func detectCommentPrefix(before string) string {
+	trimmed := strings.TrimSpace(before)
+	for _, p := range commentPrefixes {
+		if trimmed == p {
+			return p
+		}
+	}
+	return ""
+}
+
+func stripCommentPrefix(line, prefix string) string {
+	trimmed := strings.TrimLeft(line, " \t")
+	if prefix != "" && strings.HasPrefix(trimmed, prefix) {
+		return strings.TrimPrefix(trimmed, prefix)
+	}
+	return line
+}
+
+// stripContinuation checks whether s ends with an unescaped trailing '\'.
+// If so, it removes the trailing '\' (and any trailing spaces/tabs) and returns true.
+func stripContinuation(s string) (string, bool) {
+	trimmed := strings.TrimRight(s, " \t\r")
+	backslashes := 0
+	for i := len(trimmed) - 1; i >= 0 && trimmed[i] == '\\'; i-- {
+		backslashes++
+	}
+	if backslashes%2 == 1 {
+		return strings.TrimRight(trimmed[:len(trimmed)-1], " \t"), true
+	}
+	return trimmed, false
+}
+
 func parse(raw string) (Annotation, error) {
-	raw = strings.TrimSpace(raw)
-	// Split off the kind keyword
-	parts := strings.Fields(raw)
-	if len(parts) == 0 {
+	kindStr, rest := splitFirstToken(raw)
+	if kindStr == "" {
 		return Annotation{}, fmt.Errorf("empty @shgen annotation")
 	}
 
-	kind := Kind(strings.ToLower(parts[0]))
-	rest := strings.TrimSpace(raw[len(parts[0]):])
+	ann := Annotation{Kind: Kind(strings.ToLower(kindStr))}
 
-	switch kind {
-	case KindModule, KindCommand:
-		return parseModuleOrCommand(kind, rest)
-	case KindArgument:
-		return parseArgument(rest)
-	case KindValidation:
-		return parseValidation(rest)
+	switch ann.Kind {
 	case KindExternal:
-		return parseExternal(rest)
-	case KindWildcard:
-		return parseWildcard(rest)
-	default:
-		return Annotation{}, fmt.Errorf("unknown @shgen kind %q", kind)
-	}
-}
+		ann.Script = strings.TrimSpace(rest)
+		return ann, nil
 
-// Parse the remainder of the raw module or command annotation string
-//
-// Properties:
-//   - ?parent=[parent]
-//   - ?complete=[validation]
-//   - [name]
-//   - [description]
-func parseModuleOrCommand(kind Kind, raw string) (Annotation, error) {
-	ann := Annotation{Kind: kind}
-
-	// Extract optional ?parent=...
-	if m := parentRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Parent = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Modules and commands may optionally declare ?complete=... for dynamic value candidates.
-	if kind == KindModule || kind == KindCommand {
-		if m := completeRe.FindStringSubmatchIndex(raw); m != nil {
-			if kind == KindModule {
-				ann.ModuleComplete = raw[m[2]:m[3]]
-			} else {
-				ann.CommandComplete = raw[m[2]:m[3]]
+	case KindValidation:
+		// Only consume leading option=... tokens so scripts containing '=' stay intact.
+		for {
+			tok, after := splitFirstToken(rest)
+			trimmed := strings.TrimPrefix(tok, "?")
+			if !strings.HasPrefix(trimmed, "option=") {
+				break
 			}
-			raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
+			if strings.EqualFold(strings.TrimPrefix(trimmed, "option="), "nospace") {
+				ann.NoSpace = true
+			}
+			rest = after
 		}
-	}
+		ann.Name, ann.Script = splitFirstTokenPreserveNewlines(rest)
+		if ann.Name == "" {
+			return Annotation{}, fmt.Errorf("validation annotation requires a name")
+		}
+		return ann, nil
 
-	// Remaining: [name] [description]
-	fields := strings.SplitN(raw, " ", 2)
-	if len(fields) == 0 || fields[0] == "" {
-		return Annotation{}, fmt.Errorf("%s annotation requires a name", kind)
+	case KindWildcard:
+		rest = collapseWhitespaceLines(rest)
+		ann.Parent, rest = extractOpt(rest, "parent")
+		ann.Complete, rest = extractOpt(rest, "complete")
+		ann.Masquerade, _ = extractOpt(rest, "masquerade")
+		return ann, nil
+
+	case KindModule, KindCommand:
+		rest = collapseWhitespaceLines(rest)
+		ann.Parent, rest = extractOpt(rest, "parent")
+		ann.Complete, rest = extractOpt(rest, "complete")
+		ann.Name, ann.Description = splitFirstToken(rest)
+		if ann.Name == "" {
+			return Annotation{}, fmt.Errorf("%s annotation requires a name", ann.Kind)
+		}
+		return ann, nil
+
+	case KindArgument:
+		rest = collapseWhitespaceLines(rest)
+		ann.Parent, rest = extractOpt(rest, "parent")
+		validate, rest := extractOpt(rest, "validate")
+		complete, rest := extractOpt(rest, "complete")
+		if complete != "" {
+			ann.Complete = complete
+		} else {
+			ann.Complete = validate
+		}
+		ann.Alternate, rest = extractOpt(rest, "alternate")
+
+		if posStr, next := extractOpt(rest, "position"); posStr != "" {
+			n, err := strconv.Atoi(posStr)
+			if err != nil || n <= 0 {
+				return Annotation{}, fmt.Errorf("invalid positional index %q", posStr)
+			}
+			ann.Position = n
+			rest = next
+		}
+
+		if repStr, next := extractOpt(rest, "repeatable"); repStr != "" {
+			val, err := parseBool(repStr)
+			if err != nil {
+				return Annotation{}, err
+			}
+			ann.Repeatable = val
+			rest = next
+		}
+
+		ann.Name, ann.Description = splitFirstToken(rest)
+		if ann.Name == "" {
+			return Annotation{}, fmt.Errorf("argument annotation requires a name")
+		}
+		return ann, nil
+
+	default:
+		return Annotation{}, fmt.Errorf("unknown @shgen kind %q", ann.Kind)
 	}
-	ann.Name = fields[0]
-	if len(fields) > 1 {
-		ann.Description = strings.TrimSpace(fields[1])
-	}
-	return ann, nil
 }
 
-// Parse the remainder of the raw argument annotation string
-//
-// Properties:
-//   - ?parent=[parent]
-//   - ?complete=[value]
-//   - ?alternate=[name]
-//   - ?position=[index] (optional 1-based positional index)
-//   - ?repeatable=[true|false] (optional; default false)
-//   - [name] (required argument name)
-//   - [description]
-func parseArgument(raw string) (Annotation, error) {
-	ann := Annotation{Kind: KindArgument}
-
-	// Extract optional ?parent=...
-	if m := parentRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Parent = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Extract optional ?validate=...
-	if m := validateRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Validate = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Extract optional ?complete=...
-	if m := completeRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Complete = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Extract optional ?alternate=...
-	if m := alternateRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Alternate = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Extract optional ?position=...
-	if m := positionRe.FindStringSubmatchIndex(raw); m != nil {
-		n, err := strconv.Atoi(raw[m[2]:m[3]])
-		if err != nil || n <= 0 {
-			return Annotation{}, fmt.Errorf("invalid positional argument index %q", raw[m[2]:m[3]])
-		}
-		ann.Position = n
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Extract optional ?repeatable=...
-	if m := repeatableRe.FindStringSubmatchIndex(raw); m != nil {
-		val := strings.ToLower(strings.TrimSpace(raw[m[2]:m[3]]))
-		switch val {
-		case "true", "1", "yes", "y", "on":
-			ann.Repeatable = true
-		case "false", "0", "no", "n", "off":
-			ann.Repeatable = false
-		default:
-			return Annotation{}, fmt.Errorf("invalid repeatable value %q", raw[m[2]:m[3]])
-		}
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
-	}
-
-	// Remaining is: [name] [description]
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) == 0 {
-		return Annotation{}, fmt.Errorf("argument annotation requires a name")
-	}
-
-	ann.Name = fields[0]
-	if len(fields) > 1 {
-		ann.Description = strings.Join(fields[1:], " ")
-	}
-
-	return ann, nil
+func collapseWhitespaceLines(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
-// Parse the remainder of the raw validation annotation string
-//
-// Properties:
-//   - [name]
-//   - [script]
-func parseValidation(raw string) (Annotation, error) {
-	ann := Annotation{Kind: KindValidation}
-
-	// Extract optional ?option=... fragments (currently supports: nospace).
-	for {
-		m := optionRe.FindStringSubmatchIndex(raw)
-		if m == nil {
-			break
-		}
-		optVal := strings.ToLower(strings.TrimSpace(raw[m[2]:m[3]]))
-		if optVal == "nospace" {
-			ann.ValidationNoSpace = true
-		}
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
+func extractOpt(raw, key string) (val, rest string) {
+	re := optRegexes[key]
+	m := re.FindStringSubmatchIndex(raw)
+	if m == nil {
+		return "", raw
 	}
-
-	fields := strings.SplitN(strings.TrimSpace(raw), " ", 2)
-	if len(fields) == 0 || fields[0] == "" {
-		return Annotation{}, fmt.Errorf("validation annotation requires a name")
-	}
-	ann.ValidationName = fields[0]
-	if len(fields) > 1 {
-		ann.ValidationScript = strings.TrimSpace(fields[1])
-	}
-	return ann, nil
+	val = raw[m[2]:m[3]]
+	rest = strings.TrimSpace(raw[:m[0]] + " " + raw[m[1]:])
+	return val, rest
 }
 
-// Parse the remainder of the raw external annotation string
-//
-// Properties:
-//   - [script]
-func parseExternal(rest string) (Annotation, error) {
-	ann := Annotation{Kind: KindExternal}
-	ann.ExternalScript = strings.TrimSpace(rest)
-	return ann, nil
+func splitFirstToken(s string) (first, rest string) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", ""
+	}
+	idx := strings.IndexFunc(s, unicode.IsSpace)
+	if idx == -1 {
+		return s, ""
+	}
+	return s[:idx], strings.TrimSpace(s[idx:])
 }
 
-// Parse the remainder of the raw wildcard annotation string
-//
-// Properties:
-//   - ?parent=[parent]
-//   - ?complete=[validation]
-//   - ?masquerade=[command]
-func parseWildcard(raw string) (Annotation, error) {
-	ann := Annotation{Kind: KindWildcard}
-
-	// Extract optional ?parent=...
-	if m := parentRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.Parent = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
+func splitFirstTokenPreserveNewlines(s string) (first, rest string) {
+	s = strings.TrimLeft(s, " \t\n\r")
+	if s == "" {
+		return "", ""
 	}
-
-	// Extract optional ?complete=...
-	if m := completeRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.WildcardComplete = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
+	idx := strings.IndexFunc(s, unicode.IsSpace)
+	if idx == -1 {
+		return s, ""
 	}
+	return s[:idx], strings.Trim(s[idx:], " \t\n\r")
+}
 
-	// Extract optional ?masquerade=...
-	if m := masqueradeRe.FindStringSubmatchIndex(raw); m != nil {
-		ann.WildcardMasquerade = raw[m[2]:m[3]]
-		raw = strings.TrimSpace(raw[:m[0]] + raw[m[1]:])
+func parseBool(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes", "y", "on":
+		return true, nil
+	case "false", "0", "no", "n", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q", s)
 	}
-
-	return ann, nil
 }

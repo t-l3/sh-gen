@@ -115,11 +115,11 @@
 # --config points to an alternative config file; file completion is most useful here
 # @shgen argument parent=sh-gen-test complete=file --config Path to an alternative config file
 
-# --verbose enables verbose/debug output (boolean flag, no value — complete=none)
-# @shgen argument parent=sh-gen-test complete=none --verbose Enable verbose output
+# --verbose enables verbose/debug output (boolean flag — omit complete=)
+# @shgen argument parent=sh-gen-test --verbose Enable verbose output
 
 # --dry-run prints what would happen without making changes
-# @shgen argument parent=sh-gen-test complete=none --dry-run Print actions without executing them
+# @shgen argument parent=sh-gen-test --dry-run Print actions without executing them
 
 # --region sets the cloud provider region for resource operations
 # @shgen argument parent=sh-gen-test complete=regions --region Cloud provider region override
@@ -133,12 +133,12 @@
 # @shgen command parent=sh-gen-test get Retrieve one or more platform resources
 
 # Arguments for 'get'
-# @shgen argument parent=get --selector Filter resources by label selector (key=value pairs)
+# @shgen argument parent=get complete=none --selector Filter resources by label selector (key=value pairs)
 # @shgen argument parent=get complete=output-formats --output Output format override for this command
-# @shgen argument parent=get complete=none --watch Stream live updates to the resource list
+# @shgen argument parent=get --watch Stream live updates to the resource list
 # @shgen argument parent=get complete=namespaces --namespace Namespace scope for this get operation
-# @shgen argument parent=get complete=none --show-labels Include labels in the output table
-# @shgen argument parent=get complete=none --all-namespaces List resources across all namespaces
+# @shgen argument parent=get --show-labels Include labels in the output table
+# @shgen argument parent=get --all-namespaces List resources across all namespaces
 
 # --- describe ------------------------------------------------------------------
 # Show detailed information about a specific resource
@@ -147,8 +147,8 @@
 # Arguments for 'describe'
 # @shgen argument parent=describe complete=pod-names --name Name of the resource to describe
 # @shgen argument parent=describe complete=namespaces --namespace Namespace of the resource
-# @shgen argument parent=describe complete=none --events Include recent events in output
-# @shgen argument parent=describe complete=none --show-managed-fields Show managed field metadata
+# @shgen argument parent=describe --events Include recent events in output
+# @shgen argument parent=describe --show-managed-fields Show managed field metadata
 
 # --- apply ---------------------------------------------------------------------
 # Apply a configuration manifest to the cluster from a file or directory
@@ -156,12 +156,12 @@
 
 # Arguments for 'apply'
 # @shgen argument parent=apply complete=file --filename Path to the manifest file or directory to apply
-# @shgen argument parent=apply complete=none --recursive Recursively process manifest files in directories
-# @shgen argument parent=apply complete=none --force Force re-apply even when no diff is detected
-# @shgen argument parent=apply complete=none --prune Delete resources not present in the manifest
+# @shgen argument parent=apply --recursive Recursively process manifest files in directories
+# @shgen argument parent=apply --force Force re-apply even when no diff is detected
+# @shgen argument parent=apply --prune Delete resources not present in the manifest
 # @shgen argument parent=apply complete=output-formats --output Output format for the operation result
-# @shgen argument parent=apply complete=none --server-side Use server-side apply strategy
-# @shgen argument parent=apply complete=none --validate Run manifest validation before applying
+# @shgen argument parent=apply --server-side Use server-side apply strategy
+# @shgen argument parent=apply --validate Run manifest validation before applying
 
 # --- delete --------------------------------------------------------------------
 # Remove one or more resources from the cluster
@@ -170,10 +170,10 @@
 # Arguments for 'delete'
 # @shgen argument parent=delete complete=pod-names --name Name of the resource to delete
 # @shgen argument parent=delete complete=namespaces --namespace Namespace of the resource to delete
-# @shgen argument parent=delete complete=none --force Force immediate deletion bypassing graceful termination
+# @shgen argument parent=delete --force Force immediate deletion bypassing graceful termination
 # @shgen argument parent=delete complete=durations --grace-period Override the grace period seconds before deletion
 # @shgen argument parent=delete complete=bool-values --cascade Also delete dependent resources (default: true)
-# @shgen argument parent=delete complete=none --wait Wait until the resource is fully deleted before returning
+# @shgen argument parent=delete --wait Wait until the resource is fully deleted before returning
 
 # --- logs ----------------------------------------------------------------------
 # Stream or retrieve logs from a running container
@@ -182,8 +182,8 @@
 # Arguments for 'logs'
 # @shgen argument parent=logs complete=pod-names --pod Name of the pod to retrieve logs from
 # @shgen argument parent=logs complete=none --container Name of the container within the pod
-# @shgen argument parent=logs complete=none --follow Stream logs in real-time (tail -f equivalent)
-# @shgen argument parent=logs complete=none --previous Retrieve logs from the previously terminated container
+# @shgen argument parent=logs --follow Stream logs in real-time (tail -f equivalent)
+# @shgen argument parent=logs --previous Retrieve logs from the previously terminated container
 # @shgen argument parent=logs complete=tail-lines --tail Number of recent log lines to show (default: -1 = all)
 # @shgen argument parent=logs complete=durations --since Only return logs newer than a relative duration e.g. 5m
 # @shgen argument parent=logs complete=log-levels --level Minimum log level to include in output
@@ -196,9 +196,9 @@
 # Arguments for 'exec'
 # @shgen argument parent=exec complete=pod-names --pod Target pod name
 # @shgen argument parent=exec complete=none --container Target container name within the pod
-# @shgen argument parent=exec complete=none --stdin Pass stdin to the container
-# @shgen argument parent=exec complete=none --tty Allocate a TTY for the session
-# @shgen argument parent=exec complete=none -- Command separator: everything after -- is the command
+# @shgen argument parent=exec --stdin Pass stdin to the container
+# @shgen argument parent=exec --tty Allocate a TTY for the session
+# @shgen argument parent=exec -- Command separator: everything after -- is the command
 
 # --- scale ---------------------------------------------------------------------
 # Scale a deployment up or down
@@ -233,8 +233,8 @@
 # @shgen argument parent=deploy complete=file --values-file Path to a values override file
 # @shgen argument parent=deploy complete=bool-values --wait Wait for the rollout to complete before returning
 # @shgen argument parent=deploy complete=durations --timeout Timeout duration for the deploy wait (e.g. 5m)
-# @shgen argument parent=deploy complete=none --skip-tests Skip pre-deploy test suite execution
-# @shgen argument parent=deploy complete=none --canary Deploy as a canary release (small traffic percentage)
+# @shgen argument parent=deploy --skip-tests Skip pre-deploy test suite execution
+# @shgen argument parent=deploy --canary Deploy as a canary release (small traffic percentage)
 
 # --- config --------------------------------------------------------------------
 # Manage cluster configuration: contexts, credentials, defaults
@@ -245,7 +245,7 @@
 # @shgen argument parent=config complete=contexts --context Context name to act on
 # @shgen argument parent=config complete=file --kubeconfig Path to the kubeconfig file
 # @shgen argument parent=config complete=output-formats --output Output format for config view
-# @shgen argument parent=config complete=none --flatten Flatten multiple kubeconfig files into one
+# @shgen argument parent=config --flatten Flatten multiple kubeconfig files into one
 
 # --- secret --------------------------------------------------------------------
 # Create, read, and manage secrets stored in the cluster vault
@@ -257,9 +257,9 @@
 # @shgen argument parent=secret complete=namespaces --namespace Namespace for the secret
 # @shgen argument parent=secret complete=none --value Secret value (use with create; prefer --value-file)
 # @shgen argument parent=secret complete=file --value-file File containing the secret value
-# @shgen argument parent=secret complete=none --from-env Populate secret from current environment variables
+# @shgen argument parent=secret --from-env Populate secret from current environment variables
 # @shgen argument parent=secret complete=output-formats --output Output format for list and get actions
-# @shgen argument parent=secret complete=none --encrypt-at-rest Store with additional at-rest encryption layer
+# @shgen argument parent=secret --encrypt-at-rest Store with additional at-rest encryption layer
 
 # --- node ----------------------------------------------------------------------
 # Inspect and manage cluster nodes
@@ -268,9 +268,9 @@
 # Arguments for 'node'
 # @shgen argument parent=node complete=node-actions --action Node action: list, describe, cordon, uncordon, drain, taint
 # @shgen argument parent=node complete=node-names --name Name of the node to act on
-# @shgen argument parent=node complete=none --force Force the action (e.g. ignore daemon sets during drain)
-# @shgen argument parent=node complete=none --ignore-daemonsets Ignore daemon set pods when draining
-# @shgen argument parent=node complete=none --delete-emptydir-data Delete pods using emptyDir storage during drain
+# @shgen argument parent=node --force Force the action (e.g. ignore daemon sets during drain)
+# @shgen argument parent=node --ignore-daemonsets Ignore daemon set pods when draining
+# @shgen argument parent=node --delete-emptydir-data Delete pods using emptyDir storage during drain
 # @shgen argument parent=node complete=output-formats --output Output format
 
 # --- volume --------------------------------------------------------------------
@@ -304,7 +304,7 @@
 
 # Arguments for 'events'
 # @shgen argument parent=events complete=namespaces --namespace Filter events to a specific namespace
-# @shgen argument parent=events complete=none --watch Stream live events as they occur
+# @shgen argument parent=events --watch Stream live events as they occur
 # @shgen argument parent=events complete=none --since Only show events newer than a relative duration
 # @shgen argument parent=events complete=output-formats --output Output format for event listing
 
@@ -314,7 +314,7 @@
 
 # Arguments for 'version'
 # @shgen argument parent=version complete=output-formats --output Output format: json, yaml, table
-# @shgen argument parent=version complete=none --client-only Only print the client version, skip server check
+# @shgen argument parent=version --client-only Only print the client version, skip server check
 
 # --- completion ----------------------------------------------------------------
 # Output a bash/zsh/fish completion script for the CLI itself

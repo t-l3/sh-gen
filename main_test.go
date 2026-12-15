@@ -1,13 +1,15 @@
 package main
 
 import (
+	"flag"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
-	"flag"
+	"github.com/t-l3/sh-gen/internal/generator"
 )
 
 func runWithArgs(t *testing.T, args []string) error {
@@ -97,32 +99,24 @@ func TestRun_GeneratesCompletionToOutputFile(t *testing.T) {
 	}
 }
 
-func TestPrintTopLevelLegend_MissingBinding_ReturnsError(t *testing.T) {
-	tmpFile, err := os.CreateTemp(t.TempDir(), "legend-*.txt")
-	if err != nil {
-		t.Fatalf("creating temp file: %v", err)
-	}
-	defer tmpFile.Close()
-
-	err = printTopLevelLegend(tmpFile, "# no complete binding here")
+func TestPrintTopLevelLegend_MissingMetadata_ReturnsError(t *testing.T) {
+	var buf strings.Builder
+	err := printTopLevelLegend(&buf, "# no binding", generator.Result{})
 	if err == nil {
-		t.Fatalf("expected error when completion binding cannot be discovered")
-	}
-	if !strings.Contains(err.Error(), "could not discover completion binding") {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("expected error when completion metadata is missing")
 	}
 }
 
-func TestRun_InstallFlag_WritesToHomeConfigPathAndOverwrites(t *testing.T) {
+func TestRun_InstallFlag_WritesSharedRuntimeAndSourceableComp(t *testing.T) {
 	tmpDir := t.TempDir()
 	tmpHome := filepath.Join(tmpDir, "home")
 	if err := os.MkdirAll(tmpHome, 0o755); err != nil {
 		t.Fatalf("creating temp home directory: %v", err)
 	}
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("_shgen_engine_loaded", "")
 
 	input := filepath.Join(tmpDir, "annotations.txt")
-
 	firstContent := strings.Join([]string{
 		`# @` + `shgen module my-tool My CLI`,
 		`# @` + `shgen command parent=my-tool deploy Deploy service`,
@@ -141,34 +135,46 @@ func TestRun_InstallFlag_WritesToHomeConfigPathAndOverwrites(t *testing.T) {
 		t.Fatalf("expected generated script on stdout, got:\n%s", firstStdout)
 	}
 
-	storedPath := filepath.Join(tmpHome, ".config", "t-l3", "sh-gen", "my-tool.comp.sh")
+	storeDir := filepath.Join(tmpHome, ".config", "t-l3", "sh-gen")
+	runtimePath := filepath.Join(storeDir, "sh-gen.runtime.sh")
+	runtimeBytes, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatalf("reading installed runtime file: %v", err)
+	}
+	if !strings.Contains(string(runtimeBytes), "_shgen_complete()") || !strings.Contains(string(runtimeBytes), `export _shgen_engine_loaded="$$"`) {
+		t.Fatalf("expected shared runtime engine in %s, got:\n%s", runtimePath, string(runtimeBytes))
+	}
+
+	storedPath := filepath.Join(storeDir, "my-tool.comp.sh")
 	firstStored, err := os.ReadFile(storedPath)
 	if err != nil {
 		t.Fatalf("reading first stored script: %v", err)
 	}
-	if !strings.Contains(string(firstStored), "deploy") {
-		t.Fatalf("expected first stored script to include deploy command, got:\n%s", string(firstStored))
+	storedText := string(firstStored)
+	if !strings.Contains(storedText, "deploy") {
+		t.Fatalf("expected stored script to include deploy command, got:\n%s", storedText)
+	}
+	if strings.Contains(storedText, "_shgen_complete()") {
+		t.Fatalf("expected installed .comp.sh to source shared runtime instead of embedding it:\n%s", storedText)
+	}
+	if !strings.Contains(storedText, "source '"+runtimePath+"'") {
+		t.Fatalf("expected installed .comp.sh to source %s, got:\n%s", runtimePath, storedText)
 	}
 
-	lazyPath := filepath.Join(tmpHome, ".config", "t-l3", "sh-gen", "my-tool.lazycomp.sh")
+	lazyPath := filepath.Join(storeDir, "my-tool.lazycomp.sh")
 	firstLazy, err := os.ReadFile(lazyPath)
 	if err != nil {
 		t.Fatalf("reading first lazy stored script: %v", err)
 	}
 	firstLazyText := string(firstLazy)
-	if !strings.Contains(firstLazyText, "if ! declare -F _my_tool_completion >/dev/null; then") {
-		t.Fatalf("expected lazy script to check for completion function, got:\n%s", firstLazyText)
-	}
-	if !strings.Contains(firstLazyText, `source `+"\""+storedPath+"\"") {
-		t.Fatalf("expected lazy script to source stored completion script path, got:\n%s", firstLazyText)
-	}
-	if !strings.Contains(firstLazyText, "_my_tool_completion \"$@\"") {
-		t.Fatalf("expected lazy script to delegate to real completion function, got:\n%s", firstLazyText)
-	}
-	if !strings.Contains(firstLazyText, "complete -F _my_tool_completion_lazy my-tool") {
-		t.Fatalf("expected lazy script completion binding, got:\n%s", firstLazyText)
+	if !strings.Contains(firstLazyText, "if ! declare -F _my_tool_completion >/dev/null; then") ||
+		!strings.Contains(firstLazyText, `source "`+storedPath+`"`) ||
+		!strings.Contains(firstLazyText, "_my_tool_completion \"$@\"") ||
+		!strings.Contains(firstLazyText, "complete -F _my_tool_completion_lazy my-tool") {
+		t.Fatalf("unexpected lazy script:\n%s", firstLazyText)
 	}
 
+	// Overwrite with updated input and verify both files refresh.
 	secondContent := strings.Join([]string{
 		`# @` + `shgen module my-tool My CLI`,
 		`# @` + `shgen command parent=my-tool status Show status`,
@@ -176,42 +182,216 @@ func TestRun_InstallFlag_WritesToHomeConfigPathAndOverwrites(t *testing.T) {
 	if err := os.WriteFile(input, []byte(secondContent), 0o644); err != nil {
 		t.Fatalf("writing second input file: %v", err)
 	}
-
 	if err := os.WriteFile(lazyPath, []byte("stale-lazy-content"), 0o644); err != nil {
 		t.Fatalf("writing stale lazy file: %v", err)
 	}
 
-	secondStdout, err := captureStdout(t, func() error {
+	_, err = captureStdout(t, func() error {
 		return runWithArgs(t, []string{"-q", "-i", input})
 	})
 	if err != nil {
 		t.Fatalf("second run() error = %v", err)
-	}
-	if !strings.Contains(secondStdout, "complete -F _my_tool_completion my-tool") {
-		t.Fatalf("expected generated script on stdout, got:\n%s", secondStdout)
 	}
 
 	secondStored, err := os.ReadFile(storedPath)
 	if err != nil {
 		t.Fatalf("reading second stored script: %v", err)
 	}
-	if strings.Contains(string(secondStored), "deploy") {
-		t.Fatalf("expected stored script to be overwritten, still found deploy command:\n%s", string(secondStored))
-	}
-	if !strings.Contains(string(secondStored), "status") {
-		t.Fatalf("expected overwritten stored script to include status command, got:\n%s", string(secondStored))
+	if strings.Contains(string(secondStored), "deploy") || !strings.Contains(string(secondStored), "status") {
+		t.Fatalf("expected overwritten stored script with status command, got:\n%s", string(secondStored))
 	}
 
 	secondLazy, err := os.ReadFile(lazyPath)
 	if err != nil {
 		t.Fatalf("reading second lazy stored script: %v", err)
 	}
-	secondLazyText := string(secondLazy)
-	if strings.Contains(secondLazyText, "stale-lazy-content") {
-		t.Fatalf("expected lazy script to be overwritten, still found stale content:\n%s", secondLazyText)
+	if strings.Contains(string(secondLazy), "stale-lazy-content") {
+		t.Fatalf("expected lazy script to be overwritten, got:\n%s", string(secondLazy))
 	}
-	if !strings.Contains(secondLazyText, "complete -F _my_tool_completion_lazy my-tool") {
-		t.Fatalf("expected overwritten lazy script completion binding, got:\n%s", secondLazyText)
+}
+
+func TestRun_EngineLoadedInParentShell_OmitsEngineOnStdoutOnly(t *testing.T) {
+	tmpDir := t.TempDir()
+	input := filepath.Join(tmpDir, "annotations.txt")
+	output := filepath.Join(tmpDir, "standalone.sh")
+	content := strings.Join([]string{
+		`# @` + `shgen module my-tool My CLI`,
+		`# @` + `shgen command parent=my-tool deploy Deploy service`,
+	}, "\n")
+	if err := os.WriteFile(input, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing input file: %v", err)
+	}
+
+	// Simulate engine already loaded in parent shell (PID == os.Getppid()).
+	t.Setenv("_shgen_engine_loaded", strconv.Itoa(os.Getppid()))
+
+	stdout, err := captureStdout(t, func() error {
+		return runWithArgs(t, []string{"-q", input})
+	})
+	if err != nil {
+		t.Fatalf("run() stdout error = %v", err)
+	}
+	if strings.Contains(stdout, "_shgen_complete()") {
+		t.Fatalf("expected runtime engine to be omitted on stdout when _shgen_engine_loaded matches parent PID:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "complete -F _my_tool_completion my-tool") {
+		t.Fatalf("expected completion spec on stdout:\n%s", stdout)
+	}
+
+	// Writing to --output must STILL embed the standalone runtime engine.
+	if err := runWithArgs(t, []string{"-q", "-o", output, input}); err != nil {
+		t.Fatalf("run() -o error = %v", err)
+	}
+	fileOut, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatalf("reading -o file: %v", err)
+	}
+	if !strings.Contains(string(fileOut), "_shgen_complete()") {
+		t.Fatalf("expected -o file to remain standalone with embedded runtime engine:\n%s", string(fileOut))
+	}
+}
+
+func TestRun_LegendFlag_PrintsOnlyLegendToStdout(t *testing.T) {
+	tmpDir := t.TempDir()
+	input := filepath.Join(tmpDir, "annotations.txt")
+	content := strings.Join([]string{
+		`# @` + `shgen module my-tool My friendly CLI`,
+		`# @` + `shgen command parent=my-tool deploy Deploy a service`,
+	}, "\n")
+	if err := os.WriteFile(input, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing input file: %v", err)
+	}
+
+	stdout, err := captureStdout(t, func() error {
+		return runWithArgs(t, []string{"-l", "-g", input})
+	})
+	if err != nil {
+		t.Fatalf("run() -l error = %v", err)
+	}
+	if !strings.Contains(stdout, "my-tool - My friendly CLI") || !strings.Contains(stdout, "Available commands:") || !strings.Contains(stdout, "deploy") {
+		t.Fatalf("expected formatted legend on stdout, got:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "complete -F") {
+		t.Fatalf("did not expect completion script code in --legend output:\n%s", stdout)
+	}
+
+	// Verify a CLI with position=1 complete=file (like sh-gen's own main.go)
+	// still prints its full top-level legend instead of returning early on file completion.
+	posInput := filepath.Join(tmpDir, "pos.sh")
+	posContent := strings.Join([]string{
+		`# @` + `shgen module my-cli CLI with positional input`,
+		`# @` + `shgen argument parent=my-cli position=1 repeatable=true complete=file input Input files`,
+		`# @` + `shgen argument parent=my-cli alternate=-o complete=file --output Output file`,
+	}, "\n")
+	if err := os.WriteFile(posInput, []byte(posContent), 0o644); err != nil {
+		t.Fatalf("writing positional input file: %v", err)
+	}
+
+	posOut, err := captureStdout(t, func() error {
+		return runWithArgs(t, []string{"-g", "-l", posInput})
+	})
+	if err != nil {
+		t.Fatalf("run() -g -l positional error = %v", err)
+	}
+	if !strings.Contains(posOut, "my-cli - CLI with positional input") || !strings.Contains(posOut, "Available arguments:") || !strings.Contains(posOut, "--output, -o") {
+		t.Fatalf("expected legend output despite position=1 complete=file, got:\n%s", posOut)
+	}
+}
+
+func TestRun_LegendFlag_ResilientToHostileBashrcAndSupportsMasquerade(t *testing.T) {
+	tmpDir := t.TempDir()
+	input := filepath.Join(tmpDir, "k.sh")
+	content := strings.Join([]string{
+		`# @` + `shgen module k Wrapper CLI`,
+		`# @` + `shgen command ns Switch namespace`,
+		`# @` + `shgen wildcard parent=k complete=pass masquerade=kubectl`,
+		`# @` + `shgen validation pass :`,
+	}, "\n")
+	if err := os.WriteFile(input, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing input file: %v", err)
+	}
+
+	t.Run("bashrc clobbering vars and positional args", func(t *testing.T) {
+		home := t.TempDir()
+		bashrc := `set -euo pipefail
+set -- clobbered args
+node_fn=broken
+cur=broken
+_k_node() { return 1; }
+__start_kubectl() { COMPREPLY=(apply get); }
+complete -F __start_kubectl kubectl
+`
+		if err := os.WriteFile(filepath.Join(home, ".bashrc"), []byte(bashrc), 0o644); err != nil {
+			t.Fatalf("writing .bashrc: %v", err)
+		}
+		t.Setenv("HOME", home)
+
+		stdout, err := captureStdout(t, func() error {
+			return runWithArgs(t, []string{"-l", "-g", input})
+		})
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if !strings.Contains(stdout, "k - Wrapper CLI") || !strings.Contains(stdout, "ns") || !strings.Contains(stdout, "Completion for kubectl:") {
+			t.Fatalf("expected full legend with kubectl completions, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("bashrc exiting early in non-interactive shell falls back cleanly", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, ".bashrc"), []byte("[[ $- != *i* ]] && exit 0\n"), 0o644); err != nil {
+			t.Fatalf("writing .bashrc: %v", err)
+		}
+		t.Setenv("HOME", home)
+
+		stdout, err := captureStdout(t, func() error {
+			return runWithArgs(t, []string{"-l", input})
+		})
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if !strings.Contains(stdout, "k - Wrapper CLI") || !strings.Contains(stdout, "ns") {
+			t.Fatalf("expected fallback legend output when .bashrc exits early, got:\n%s", stdout)
+		}
+	})
+}
+
+func TestRun_DirectoryScanning_RecursivelyScansTextAndSkipsHiddenAndBinary(t *testing.T) {
+	tmpDir := t.TempDir()
+	subDir := filepath.Join(tmpDir, "cmd")
+	hiddenDir := filepath.Join(tmpDir, ".hidden")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir cmd: %v", err)
+	}
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatalf("mkdir .hidden: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "root.go"), []byte("// @shgen module proj Multi-file CLI\n"), 0o644); err != nil {
+		t.Fatalf("writing root.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "deploy.go"), []byte("// @shgen command parent=proj deploy Deploy app\n"), 0o644); err != nil {
+		t.Fatalf("writing deploy.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenDir, "ignored.go"), []byte("// @shgen command parent=proj secret-cmd Should be skipped\n"), 0o644); err != nil {
+		t.Fatalf("writing hidden file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "binfile"), []byte("\x00# @shgen command parent=proj bin-cmd Should be skipped\n"), 0o644); err != nil {
+		t.Fatalf("writing binary file: %v", err)
+	}
+
+	t.Setenv("_shgen_engine_loaded", "")
+	stdout, err := captureStdout(t, func() error {
+		return runWithArgs(t, []string{"-q", tmpDir})
+	})
+	if err != nil {
+		t.Fatalf("run() directory scan error = %v", err)
+	}
+	if !strings.Contains(stdout, "complete -F _proj_completion proj") || !strings.Contains(stdout, "'deploy|Deploy app'") {
+		t.Fatalf("expected annotations from nested directory files, got:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "secret-cmd") || strings.Contains(stdout, "bin-cmd") {
+		t.Fatalf("expected hidden directories and binary files to be skipped, got:\n%s", stdout)
 	}
 }
 

@@ -7,7 +7,7 @@
 ## Usage
 
 ```
-sh-gen [flags] <file> [file...]
+sh-gen [flags] <path> [path...]
 
 Usage:
 
@@ -15,28 +15,33 @@ Usage:
 
 Available arguments:
    --output, -o (Write completion output to a file instead of stdout)
-  --install, -i (Install completion output to ~/.config/t-l3/sh-gen/{[name].comp.sh,[name].lazycomp.sh})
-  --name, -n (Override the program name used in the generated completion script)
+  --install, -i (Store completion output in ~/.config/t-l3/sh-gen/{sh-gen.runtime.sh,[name].comp.sh,[name].lazycomp.sh})
+     --name, -n (Override the program name used in the generated completion script)
   --grouped, -g (Group completion output into completion types)
+   --legend, -l (Print only the top-level help legend to stdout)
     --quiet, -q (Suppress top-level legend output to stderr)
    --silent, -s (Suppress all non-error output (script + top-level legend))
 ```
 
-Annotations can appear in any file — shell scripts, Go source, Python, plain text — anywhere a line contains `@shgen`. Lines that don't contain a recognised annotation are silently ignored.
+Inputs may be individual files or directories (directories are walked recursively, skipping hidden directories, `node_modules`, `vendor`, and binary files).
+
+Annotations can appear in any file — shell scripts, Go source, Python, plain text — anywhere a line contains `@shgen`. Lines that don't contain a recognised annotation are silently ignored. Any annotation can span multiple lines by ending lines with a trailing `\`; matching leading comment prefixes (`#`, `//`, `--`, `;`, `/*`, `*`) are automatically stripped on continuation lines.
 
 ## Annotations
 
 Annotation arguments preceded with a `?` are optional:
 
 ```
-@shgen module    ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
-@shgen command   ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
-@shgen argument  ?parent=[parent]  ?complete=[mode]  ?alternate=[name]  ?position=[index]  ?repeatable=[true|false]  [name]  [description]
-@shgen wildcard  ?parent=[parent]  complete=[validation] ?masquerade=[command]
+@shgen module     ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
+@shgen command    ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
+@shgen argument   ?parent=[parent]  ?complete=[mode]  ?alternate=[name]  ?position=[index]  ?repeatable=[true|false]  [name]  [description]
+@shgen wildcard   ?parent=[parent]  complete=[validation] ?masquerade=[command]
 
-@shgen validation  [name]  [script]
-@shgen external            [script]
+@shgen validation ?option=nospace   [name]  [script]
+@shgen external                     [script]
 ```
+
+> **Path-qualified parents:** When multiple submodules share a command or submodule name (e.g. `secret list` and `node list`), disambiguate `parent=` with `/`-separated paths such as `parent=secret/list` or `parent=node/list`. Bare names (`parent=deploy`) continue to work whenever unambiguous.
 
 ### `module`
 
@@ -77,6 +82,7 @@ For positional arguments, set `position=<index>` (1-based) to indicate which pos
 Arguments are non-repeatable by default: once a flag has already been used in the current command line, it will not be suggested again. Set `repeatable=true` to allow a flag to continue being suggested after first use.
 
 Arguments support custom completion values ("validation") by setting the optional `complete=` option.
+**Boolean vs. value-taking flags:** omitting `complete=` marks a flag as boolean (it does not consume the following word), whereas setting `complete=none`, `complete=file`, or `complete=<validation>` marks it as taking a value (consuming the next word for context variables).
 See [`validation`](#validation) for info on usage of the `complete=` option.
 
 Example arguments:
@@ -84,18 +90,22 @@ Example arguments:
 ```
 @shgen argument parent=deploy complete=image-tags  --tag     Image tag to deploy
 @shgen argument parent=deploy complete=file        --values  Path to a values file
-@shgen argument parent=deploy complete=none        --secret  A secret value (no completion)
+@shgen argument parent=deploy complete=none        --secret  A secret value (takes a free-form value, no completion)
+@shgen argument parent=deploy                      --dry-run Print plan without deploying (boolean flag)
 @shgen argument parent=deploy repeatable=true      --label   Label selector (can be provided multiple times)
 @shgen argument parent=deploy position=1           service   Service name positional argument
 ```
 
 ### `validation`
 
-Defines a named completion function. The `[script]` is a single shell expression that prints newline-separated completion candidates to stdout. Reference it from `argument` annotations using `complete=<name>`.
+Defines a named completion function. The `[script]` is a shell expression (single-line or multi-line using `\`) that prints newline- or whitespace-separated completion candidates to stdout. Reference it from `module`, `command`, or `argument` annotations using `complete=<name>`.
+
+Add `option=nospace` to suppress bash's trailing space after completing a candidate (useful for path-like or prefix completions):
 
 ```
-@shgen validation image-tags  echo -e "latest\nstable\nv1.0.0"
-@shgen validation namespaces  kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'
+@shgen validation image-tags                  echo -e "latest\nstable\nv1.0.0"
+@shgen validation namespaces                  kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'
+@shgen validation option=nospace repo-dirs    ls -1d "$HOME"/src/"$cur"*/ 2>/dev/null | sed 's#^.*/##'
 ```
 
 In `validation` scripts, `cur` is already provided by the generated completion function, enabling reference to the relevant current word as shown below.
@@ -109,21 +119,22 @@ Supported validations:
 
 | `complete=` value | Behaviour |
 |--------------------|-----------|
-| *(omitted)*        | No value completion; only the flag name is suggested |
-| `file`             | Delegates to bash's default filename completion |
-| `none`             | Suppresses all completions after this flag (e.g. free-form strings, passwords) |
-| `<validation-name>` | Calls the named `validation` function to get dynamic candidates |
+| *(omitted)*        | Boolean / value-less flag; only the flag name is suggested |
+| `file`             | Value-taking flag; delegates to bash's default filename completion |
+| `none`             | Value-taking flag; suppresses completions after this flag (e.g. free-form strings, passwords) |
+| `<validation-name>` | Value-taking flag; calls the named `validation` function to get dynamic candidates |
 
 #### Validation context variables
 
-Generated completion exposes parsed command/argument context to validation scripts, to give validation scripts easy access to the already parsed values.
+Generated completion exposes parsed command/argument context to validation scripts as `local` variables (automatically cleaned up after completion returns). The variable prefix is derived from the uppercased, sanitized program name (`_<PROGRAM>_`, e.g. `_K_` for `k` or `_MY_TOOL_` for `my-tool`).
 
 Available variable patterns:
 
-- `_K_ARG_<NAME>`: resolved value for known arguments in the current node (flags and positional arguments with `position=`)  
+- `_<PROGRAM>_COM_<NAME>`: matched command/module path tokens (e.g. `_K_COM_SECRET` for `k secret ...`)
+- `_<PROGRAM>_ARG_<NAME>`: resolved value for known arguments in the current node (space-separated flags, `--flag=value` / `-f=value`, and positional arguments with `position=`)
   - For an `argument` annotation with name `--namespace` -> `_K_ARG_NAMESPACE`
   - For an `argument` annotation with `name=secret` and `position=1` -> `_K_ARG_SECRET`
-- `_K_COM_ARG1`, `_K_COM_ARG2`, ...: positional values after the matched node path  
+- `_<PROGRAM>_COM_ARG1`, `_<PROGRAM>_COM_ARG2`, ...: positional values after the matched node path
   - For the secret name in `k secret my-secret ...` -> `_K_COM_ARG1`
 
 Names are sanitized to shell-safe variable names at runtime (uppercased, non `[a-zA-Z0-9_]` converted to `_`).
@@ -185,7 +196,7 @@ Then wire passthrough behaviour with `validation` + `wildcard`:
 # @shgen command parent=my-tool  deploy  Deploy a service to an environment
 # @shgen argument parent=deploy  complete=envs   --env     Target environment
 # @shgen argument parent=deploy  complete=file   --config  Path to config file
-# @shgen argument parent=deploy  complete=none   --dry-run Print plan without deploying
+# @shgen argument parent=deploy                  --dry-run Print plan without deploying
 ```
 
 Generate and source the completion script (the root legend is printed to `stderr` by default, so `stdout` remains script-only and can be redirected/sourced safely):
@@ -198,12 +209,18 @@ my-tool # <TAB><TAB>
 
 Output control flags:
 
+- `--legend` / `-l`: print only the top-level help legend to `stdout` (useful directly in a script's `--help` handler, e.g. `sh-gen -l -g "$0"`).
 - `--quiet` / `-q`: suppress the root legend (`stderr`) while still emitting the completion script (`stdout` or `--output` file).
 - `--silent` / `-s`: suppress all non-error terminal output (both script output and legend output).
 
-When using `--install` / `-i`, sh-gen writes two files under `~/.config/t-l3/sh-gen/`:
+### Shared Runtime Engine & `--install`
 
-- `[name].comp.sh`: full generated completion script
+All `sh-gen` scripts share a single generic bash runtime engine (`_shgen_complete` and helpers). When loaded, the runtime exports `_shgen_engine_loaded="$$"` (the current bash shell PID). If you run `sh-gen` to `stdout` from a shell where the runtime is already loaded, `sh-gen` detects the matching parent PID and omits re-printing the engine; files written via `--output` always remain standalone.
+
+When using `--install` / `-i`, `sh-gen` writes three files under `~/.config/t-l3/sh-gen/`:
+
+- `sh-gen.runtime.sh`: shared runtime engine sourced once across all installed completions
+- `[name].comp.sh`: minimal declarative completion script for `[name]` (sources `sh-gen.runtime.sh` if not already loaded)
 - `[name].lazycomp.sh`: lightweight wrapper that checks whether the real completion function is loaded, sources `[name].comp.sh` if needed, then delegates to that function
 
 See [`example.txt`](.dev/example.txt) for a comprehensive multi-command annotation file modelling a fictional `sh-gen-test` CLI, suitable for manual testing of completion behaviour.

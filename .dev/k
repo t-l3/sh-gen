@@ -14,7 +14,7 @@ Available commands:
            secret       (Print the string value for each key in a given secret or for the provided key)
               all       (Print all resources)
 
-Additional completion:
+Completion for kubectl:
 annotate       completion     drain          kustomize      rollout
 api-resources  config         edit           label          run
 api-versions   cordon         events         logs           scale
