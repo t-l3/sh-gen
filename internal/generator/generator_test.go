@@ -664,6 +664,14 @@ func TestGenerate_EndToEnd_DevExamplesPassBashSyntaxAndCompletion(t *testing.T) 
 			wantSub: "latest",
 		},
 		{
+			path:    filepath.Join("..", "..", ".dev", "cd-search.sh"),
+			prog:    "cd-search",
+			line:    "cd-search /tm",
+			words:   `cd-search /tm`,
+			cword:   1,
+			wantSub: "/tmp/",
+		},
+		{
 			path:    filepath.Join("..", "..", "main.go"),
 			prog:    "sh-gen",
 			line:    "sh-gen --",

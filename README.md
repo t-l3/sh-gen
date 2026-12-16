@@ -226,3 +226,5 @@ When using `--install` / `-i`, `sh-gen` writes three files under `~/.config/t-l3
 See [`example.txt`](.dev/example.txt) for a comprehensive multi-command annotation file modelling a fictional `sh-gen-test` CLI, suitable for manual testing of completion behaviour.
 
 See [my example kubectl wrapper - `k`](.dev/k) for an example of a wrapper script with its own bash completion, in addition to handling the wrapped application's completion too.
+
+See [`cd-search.sh`](.dev/cd-search.sh) for a sourcable bash function example that searches across multiple root directories for a matching sub-path, with repeatable path/sub-path completion and alias completion support.
