@@ -38,9 +38,93 @@ jobs:
       - name: Run tests
         run: go test -race -v ./...
 
+  version:
+    name: Version & Tag
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.semver.outputs.version }}
+      semver: ${{ steps.semver.outputs.semver }}
+      major_minor: ${{ steps.semver.outputs.major_minor }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine semantic version and tag main
+        id: semver
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          write_outputs() {
+            local ver="$1"
+            echo "version=${ver}" >> "$GITHUB_OUTPUT"
+            if [[ "$ver" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "semver=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
+              echo "major_minor=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+            else
+              echo "semver=" >> "$GITHUB_OUTPUT"
+              echo "major_minor=" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          # Tag push: use the pushed semver tag directly.
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            write_outputs "${GITHUB_REF_NAME}"
+            exit 0
+          fi
+
+          # Non-main or PR builds: do not create tags.
+          if [[ "${GITHUB_EVENT_NAME}" != "push" || "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            existing=$(git tag --points-at HEAD --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+            write_outputs "${existing:-dev}"
+            exit 0
+          fi
+
+          # Push to main: reuse existing semver tag on HEAD if already tagged.
+          existing=$(git tag --points-at HEAD --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [[ -n "$existing" ]]; then
+            echo "HEAD is already tagged with ${existing}"
+            write_outputs "$existing"
+            exit 0
+          fi
+
+          last_tag=$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [[ -z "$last_tag" ]]; then
+            next_tag="v0.1.0"
+          else
+            IFS=. read -r major minor patch <<< "${last_tag#v}"
+            subjects=$(git log "${last_tag}..HEAD" --format='%s')
+            bodies=$(git log "${last_tag}..HEAD" --format='%b')
+            if grep -Eq '^[a-zA-Z]+(\([^)]+\))?!:' <<< "$subjects" || \
+               grep -Eq '^BREAKING[ -]CHANGE:' <<< "$bodies"; then
+              major=$((major + 1))
+              minor=0
+              patch=0
+            elif grep -Eq '^feat(\([^)]+\))?:' <<< "$subjects"; then
+              minor=$((minor + 1))
+              patch=0
+            else
+              patch=$((patch + 1))
+            fi
+            next_tag="v${major}.${minor}.${patch}"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$next_tag" -m "Release ${next_tag}"
+          git push origin "$next_tag"
+
+          echo "Created and pushed tag ${next_tag}"
+          write_outputs "$next_tag"
+
   docker:
     name: Build & Publish Container
-    needs: test
+    needs: [test, version]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -74,13 +158,19 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ needs.version.outputs.semver }},enable=${{ needs.version.outputs.semver != '' && github.ref_type != 'tag' }}
+            type=raw,value=${{ needs.version.outputs.major_minor }},enable=${{ needs.version.outputs.major_minor != '' && github.ref_type != 'tag' }}
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

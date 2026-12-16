@@ -11,9 +11,10 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG VERSION=dev
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/sh-gen .
+    go build -trimpath -ldflags="-s -w -X github.com/t-l3/sh-gen/internal/generator.Version=${VERSION}" -o /out/sh-gen .
 
 FROM scratch
 

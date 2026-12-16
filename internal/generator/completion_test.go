@@ -1,6 +1,10 @@
 package generator
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -298,5 +302,178 @@ func TestGenerate_ValidationContextVariables_AvailableForArgumentCompletion(t *t
 	)
 	if !strings.Contains(strings.Join(shortEqReplies, ","), "ns:staging") {
 		t.Fatalf("expected ns:staging for -n=staging, got %#v", shortEqReplies)
+	}
+}
+
+func TestGenerate_QuotedAndEscapedValueCompletion(t *testing.T) {
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "k"},
+		{Kind: annotation.KindCommand, Parent: "k", Name: "pick", Complete: "items"},
+		{Kind: annotation.KindArgument, Parent: "pick", Name: "--flag", Description: "a flag"},
+		{Kind: annotation.KindValidation, Name: "items", Script: `printf '%s\n' 'my\ cool\ project' 'my\ cool\ \$price' 'it\'\''s\ ok' '-dash\ value'`},
+		{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+	}
+
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+	t.Run("unquoted escapes spaces and special characters", func(t *testing.T) {
+		_, got := runBashCompletion(t, scriptPath, "_k_completion",
+			"k pick my", `k pick my`, 2, "")
+		slices.Sort(got)
+		want := []string{`my\ cool\ \$price`, `my\ cool\ project`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("backslash-escaped cur matches and stays escaped", func(t *testing.T) {
+		_, got := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick my\ cool\ p`, `k pick 'my\ cool\ p'`, 2, "")
+		want := []string{`my\ cool\ project`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("open double quote leaves spaces unescaped and escapes dollar", func(t *testing.T) {
+		_, got := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick "my`, `k pick '"my'`, 2, "")
+		slices.Sort(got)
+		want := []string{`my cool \$price`, `my cool project`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("open single quote leaves dollar literal and escapes apostrophe", func(t *testing.T) {
+		_, got := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick 'my`, `k pick "'my"`, 2, "")
+		slices.Sort(got)
+		want := []string{`my cool $price`, `my cool project`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+
+		_, apos := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick 'it`, `k pick "'it"`, 2, "")
+		wantApos := []string{`it'\''s ok`}
+		if !slices.Equal(apos, wantApos) {
+			t.Fatalf("apostrophe in single quote got %#v, want %#v", apos, wantApos)
+		}
+	})
+
+	t.Run("closed outer quotes wrap completed replies", func(t *testing.T) {
+		_, dq := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick "my cool p"`, `k pick '"my cool p"'`, 2, "")
+		wantDQ := []string{`"my cool project"`}
+		if !slices.Equal(dq, wantDQ) {
+			t.Fatalf("closed double quote got %#v, want %#v", dq, wantDQ)
+		}
+
+		_, sq := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick 'my cool p'`, `k pick "'my cool p'"`, 2, "")
+		wantSQ := []string{`'my cool project'`}
+		if !slices.Equal(sq, wantSQ) {
+			t.Fatalf("closed single quote got %#v, want %#v", sq, wantSQ)
+		}
+	})
+
+	t.Run("quoted leading dash completes value instead of flag", func(t *testing.T) {
+		_, got := runBashCompletion(t, scriptPath, "_k_completion",
+			`k pick "-d`, `k pick '"-d'`, 2, "")
+		want := []string{`-dash value`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("quoted dash value got %#v, want %#v", got, want)
+		}
+	})
+}
+
+func TestGenerate_ValidationContextVariables_DequotesQuotedAndEscapedArgs(t *testing.T) {
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "k"},
+		{Kind: annotation.KindCommand, Parent: "k", Name: "secret"},
+		{Kind: annotation.KindArgument, Parent: "secret", Name: "--namespace", Alternate: "-n", Complete: "none"},
+		{Kind: annotation.KindArgument, Parent: "secret", Name: "secret", Position: 1},
+		{Kind: annotation.KindArgument, Parent: "secret", Name: "--key", Complete: "ctx-values"},
+		{Kind: annotation.KindValidation, Name: "ctx-values", Script: `printf "ns:%s\narg1:%s\nargsecret:%s\n" "$_K_ARG_NAMESPACE" "$_K_COM_ARG1" "$_K_ARG_SECRET" | sed 's/ /\\ /g'`},
+		{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+	}
+
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+	_, replies := runBashCompletion(
+		t, scriptPath, "_k_completion",
+		`k secret "my secret" --namespace "kube system" --key `,
+		`k secret '"my secret"' --namespace '"kube system"' --key ""`,
+		6, "",
+	)
+	got := strings.Join(replies, ",")
+	for _, want := range []string{`ns:kube\ system`, `arg1:my\ secret`, `argsecret:my\ secret`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in replies, got %#v", want, replies)
+		}
+	}
+
+	_, eqReplies := runBashCompletion(
+		t, scriptPath, "_k_completion",
+		`k secret my\ secret --namespace="kube public" --key `,
+		`k secret 'my\ secret' '--namespace="kube public"' --key ""`,
+		5, "",
+	)
+	eqGot := strings.Join(eqReplies, ",")
+	for _, want := range []string{`ns:kube\ public`, `arg1:my\ secret`} {
+		if !strings.Contains(eqGot, want) {
+			t.Fatalf("expected %q in eqReplies, got %#v", want, eqReplies)
+		}
+	}
+}
+
+func TestGenerate_Dequote_DoesNotExecuteCommandSubstitution(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "pwned")
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "k", Complete: "vals"},
+		{Kind: annotation.KindValidation, Name: "vals", Script: `echo "safe"`},
+		{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+	}
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+	payload := fmt.Sprintf(`"$(touch %s)`, marker)
+	runBashCompletion(t, scriptPath, "_k_completion",
+		"k "+payload, fmt.Sprintf("k '%s'", payload), 1, "")
+
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("dequoting executed command substitution and created %s", marker)
+	}
+}
+
+func TestGenerate_FileCompletion_SupportsQuotedAndEscapedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "my cool file.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatalf("writing fixture file: %v", err)
+	}
+
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "k", Complete: "file"},
+		{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+	}
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+	cdSetup := fmt.Sprintf("cd %q", dir)
+
+	for _, tc := range []struct {
+		name  string
+		line  string
+		words string
+	}{
+		{"double quoted", `k "my cool`, `k '"my cool'`},
+		{"single quoted", `k 'my cool`, `k "'my cool"`},
+		{"backslash escaped", `k my\ cool`, `k 'my\ cool'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got := runBashCompletion(t, scriptPath, "_k_completion", tc.line, tc.words, 1, cdSetup)
+			want := []string{"my cool file.txt"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s got %#v, want %#v", tc.name, got, want)
+			}
+		})
 	}
 }

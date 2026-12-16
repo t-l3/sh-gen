@@ -9,12 +9,12 @@
 {{ .RuntimeScript }}
 {{- else if eq .RuntimeMode "source" }}
 
-if ! declare -F _shgen_complete >/dev/null; then
+if ! declare -F _shgen_complete >/dev/null || [[ "${_shgen_engine_version:-}" != {{ bashQuote .RuntimeVersion }} ]]; then
     source {{ bashQuote .RuntimePath }}
 fi
 {{- else if eq .RuntimeMode "omit" }}
 
-# Using already-loaded sh-gen runtime engine.
+# Using already-loaded sh-gen runtime engine ({{ .RuntimeVersion }}).
 {{- end }}
 {{- if .Externals }}
 

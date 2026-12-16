@@ -214,7 +214,10 @@ var isTerminal = func(f *os.File) bool {
 
 func isEngineLoadedInParentShell() bool {
 	loadedPID := strings.TrimSpace(os.Getenv("_shgen_engine_loaded"))
-	return loadedPID != "" && loadedPID == strconv.Itoa(os.Getppid())
+	if loadedPID == "" || loadedPID != strconv.Itoa(os.Getppid()) {
+		return false
+	}
+	return generator.IsVersionSatisfied(os.Getenv("_shgen_engine_version"), generator.RuntimeVersion())
 }
 
 func scanInputs(paths []string) ([]annotation.Annotation, error) {

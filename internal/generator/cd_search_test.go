@@ -86,7 +86,7 @@ func TestCdSearch_GeneratedCompletion(t *testing.T) {
 			fmt.Sprintf(`cd-search %q %q %q ""`, root1, missingRoot, root2), 4, "")
 
 		slices.Sort(got)
-		want := []string{"Elden Ring/", "acme/", "personal/", "shared/", "t-l3/"}
+		want := []string{"Elden\\ Ring/", "acme/", "personal/", "shared/", "t-l3/"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
@@ -123,6 +123,114 @@ func TestCdSearch_GeneratedCompletion(t *testing.T) {
 		want := []string{"t-l3/other-proj/", "t-l3/sh-gen/"}
 		if !slices.Equal(nested, want) {
 			t.Fatalf("alias completion got %#v, want %#v", nested, want)
+		}
+	})
+}
+
+func TestCdSearch_QuotedAndSpacedCompletion(t *testing.T) {
+	baseDir := t.TempDir()
+	root1 := filepath.Join(baseDir, "root1")
+	root2 := filepath.Join(baseDir, "root2")
+	spacedRoot := filepath.Join(baseDir, "my roots")
+
+	dirs := []string{
+		filepath.Join(root1, "my cool project", "sub dir"),
+		filepath.Join(root2, "my cool other project", "nested"),
+		filepath.Join(spacedRoot, "space root project"),
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	f, err := os.Open(cdSearchScriptPath())
+	if err != nil {
+		t.Fatalf("opening cd-search.sh: %v", err)
+	}
+	anns, err := annotation.Scan(f, cdSearchScriptPath())
+	f.Close()
+	if err != nil {
+		t.Fatalf("scanning cd-search.sh: %v", err)
+	}
+	anns = append(anns, annotation.Annotation{Kind: annotation.KindExternal, Script: bashCompWordsHelper()})
+	compFile := generateScriptFile(t, anns, Options{})
+	aliasSetup := fmt.Sprintf("shopt -s expand_aliases\nalias src=%q\n", fmt.Sprintf("cd-search %s %s", root1, root2))
+
+	t.Run("unquoted completion escapes spaces and continues on backslash-escaped prefix", func(t *testing.T) {
+		_, got := runBashCompletion(t, compFile, "_cd_search_alias",
+			"src my", `src my`, 1, aliasSetup)
+		slices.Sort(got)
+		want := []string{`my\ cool\ other\ project/`, `my\ cool\ project/`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("unquoted partial got %#v, want %#v", got, want)
+		}
+
+		_, cont := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src my\ cool\ o`, `src 'my\ cool\ o'`, 1, aliasSetup)
+		wantCont := []string{`my\ cool\ other\ project/`}
+		if !slices.Equal(cont, wantCont) {
+			t.Fatalf("backslash-escaped continuation got %#v, want %#v", cont, wantCont)
+		}
+	})
+
+	t.Run("double-quoted completion keeps spaces unescaped and drills on closed quotes", func(t *testing.T) {
+		_, got := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src "my`, `src '"my'`, 1, aliasSetup)
+		slices.Sort(got)
+		want := []string{"my cool other project/", "my cool project/"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("double-quoted partial got %#v, want %#v", got, want)
+		}
+
+		_, cont := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src "my cool p`, `src '"my cool p'`, 1, aliasSetup)
+		wantCont := []string{"my cool project/"}
+		if !slices.Equal(cont, wantCont) {
+			t.Fatalf("double-quoted continuation got %#v, want %#v", cont, wantCont)
+		}
+
+		_, drill := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src "my cool project/"`, `src '"my cool project/"'`, 1, aliasSetup)
+		wantDrill := []string{`"my cool project/sub dir/"`}
+		if !slices.Equal(drill, wantDrill) {
+			t.Fatalf("closed double-quoted drill got %#v, want %#v", drill, wantDrill)
+		}
+	})
+
+	t.Run("single-quoted completion keeps spaces unescaped and drills on closed quotes", func(t *testing.T) {
+		_, got := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src 'my`, `src "'my"`, 1, aliasSetup)
+		slices.Sort(got)
+		want := []string{"my cool other project/", "my cool project/"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("single-quoted partial got %#v, want %#v", got, want)
+		}
+
+		_, drill := runBashCompletion(t, compFile, "_cd_search_alias",
+			`src 'my cool project/'`, `src "'my cool project/'"`, 1, aliasSetup)
+		wantDrill := []string{`'my cool project/sub dir/'`}
+		if !slices.Equal(drill, wantDrill) {
+			t.Fatalf("closed single-quoted drill got %#v, want %#v", drill, wantDrill)
+		}
+	})
+
+	t.Run("quoted root with spaces and quoted absolute first arg", func(t *testing.T) {
+		_, got := runBashCompletion(t, compFile, "_cd_search_completion",
+			fmt.Sprintf(`cd-search "%s" sp`, spacedRoot),
+			fmt.Sprintf(`cd-search '"%s"' sp`, spacedRoot), 2, "")
+		want := []string{`space\ root\ project/`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("quoted root completion got %#v, want %#v", got, want)
+		}
+
+		prefix := filepath.Join(baseDir, "my")
+		_, absGot := runBashCompletion(t, compFile, "_cd_search_completion",
+			fmt.Sprintf(`cd-search "%s`, prefix),
+			fmt.Sprintf(`cd-search '"%s'`, prefix), 1, "")
+		wantAbs := []string{spacedRoot + "/"}
+		if !slices.Equal(absGot, wantAbs) {
+			t.Fatalf("quoted absolute first arg got %#v, want %#v", absGot, wantAbs)
 		}
 	})
 }

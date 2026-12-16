@@ -142,7 +142,9 @@ func TestRun_InstallFlag_WritesSharedRuntimeAndSourceableComp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading installed runtime file: %v", err)
 	}
-	if !strings.Contains(string(runtimeBytes), "_shgen_complete()") || !strings.Contains(string(runtimeBytes), `export _shgen_engine_loaded="$$"`) {
+	if !strings.Contains(string(runtimeBytes), "_shgen_complete()") ||
+		!strings.Contains(string(runtimeBytes), `export _shgen_engine_loaded="$$"`) ||
+		!strings.Contains(string(runtimeBytes), `export _shgen_engine_version="$_shgen_runtime_ver"`) {
 		t.Fatalf("expected shared runtime engine in %s, got:\n%s", runtimePath, string(runtimeBytes))
 	}
 
@@ -223,8 +225,13 @@ func TestRun_EngineLoadedInParentShell_OmitsEngineOnStdoutOnly(t *testing.T) {
 		t.Fatalf("writing input file: %v", err)
 	}
 
-	// Simulate engine already loaded in parent shell (PID == os.Getppid()).
+	origVersion := generator.Version
+	t.Cleanup(func() { generator.Version = origVersion })
+	generator.Version = "v1.1.0"
+
+	// Simulate matching runtime version already loaded in parent shell.
 	t.Setenv("_shgen_engine_loaded", strconv.Itoa(os.Getppid()))
+	t.Setenv("_shgen_engine_version", "v1.1.0")
 
 	stdout, err := captureStdout(t, func() error {
 		return runWithArgs(t, []string{"-q", input})
@@ -233,13 +240,40 @@ func TestRun_EngineLoadedInParentShell_OmitsEngineOnStdoutOnly(t *testing.T) {
 		t.Fatalf("run() stdout error = %v", err)
 	}
 	if strings.Contains(stdout, "_shgen_complete()") {
-		t.Fatalf("expected runtime engine to be omitted on stdout when _shgen_engine_loaded matches parent PID:\n%s", stdout)
+		t.Fatalf("expected runtime engine to be omitted on stdout when PID and version match:\n%s", stdout)
 	}
 	if !strings.Contains(stdout, "complete -F _my_tool_completion my-tool") {
 		t.Fatalf("expected completion spec on stdout:\n%s", stdout)
 	}
 
-	// Writing to --output must STILL embed the standalone runtime engine.
+	// Newer runtime already loaded in parent shell should also omit (no downgrade).
+	t.Setenv("_shgen_engine_version", "v2.0.0")
+	newerStdout, err := captureStdout(t, func() error {
+		return runWithArgs(t, []string{"-q", input})
+	})
+	if err != nil {
+		t.Fatalf("run() newer version error = %v", err)
+	}
+	if strings.Contains(newerStdout, "_shgen_complete()") {
+		t.Fatalf("expected runtime engine to be omitted when parent shell has newer version:\n%s", newerStdout)
+	}
+
+	// Older runtime (or pre-versioned runtime without _shgen_engine_version) must embed so the shell upgrades.
+	for _, staleVer := range []string{"", "v1.0.0", "dev+deadbeef"} {
+		t.Setenv("_shgen_engine_version", staleVer)
+		upgradeStdout, err := captureStdout(t, func() error {
+			return runWithArgs(t, []string{"-q", input})
+		})
+		if err != nil {
+			t.Fatalf("run() stale version %q error = %v", staleVer, err)
+		}
+		if !strings.Contains(upgradeStdout, "_shgen_complete()") {
+			t.Fatalf("expected runtime engine to be embedded when parent shell has stale version %q:\n%s", staleVer, upgradeStdout)
+		}
+	}
+
+	// Writing to --output must STILL embed the standalone runtime engine even when versions match.
+	t.Setenv("_shgen_engine_version", "v1.1.0")
 	if err := runWithArgs(t, []string{"-q", "-o", output, input}); err != nil {
 		t.Fatalf("run() -o error = %v", err)
 	}

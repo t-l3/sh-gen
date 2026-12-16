@@ -50,19 +50,25 @@ func generateScriptFile(t *testing.T, anns []annotation.Annotation, opts Options
 
 func runBashCompletion(t *testing.T, scriptPath, fn, line, words string, cword int, extraSetup string) (printed string, replies []string) {
 	t.Helper()
+	return runBashCompletionAtPoint(t, scriptPath, fn, line, len(line), words, cword, extraSetup)
+}
+
+func runBashCompletionAtPoint(t *testing.T, scriptPath, fn, line string, point int, words string, cword int, extraSetup string) (printed string, replies []string) {
+	t.Helper()
+	quotedLine := "'" + strings.ReplaceAll(line, "'", `'\''`) + "'"
 	script := fmt.Sprintf(`
 set +e
 source %q
 %s
-COMP_LINE=%q
-COMP_POINT=${#COMP_LINE}
+COMP_LINE=%s
+COMP_POINT=%d
 COMP_WORDS=(%s)
 COMP_CWORD=%d
 COMPREPLY=()
 %s
 printf '__PRINT_END__\n'
 printf '%%s\n' "${COMPREPLY[@]}"
-`, scriptPath, extraSetup, line, words, cword, fn)
+`, scriptPath, extraSetup, quotedLine, point, words, cword, fn)
 
 	cmd := exec.Command("bash", "--norc", "--noprofile", "-c", script)
 	raw, err := cmd.CombinedOutput()
@@ -178,6 +184,48 @@ complete -F __start_kubectl kubectl`},
 	if len(replies) != 1 || replies[0] != ".dev/data" {
 		t.Fatalf("expected delegated completion to receive .dev/ intact, got %#v", replies)
 	}
+}
+
+func TestGenerate_WildcardMasquerade_PreservesMidLineCursorPosition(t *testing.T) {
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "k"},
+		{Kind: annotation.KindWildcard, Parent: "k", Complete: "kubectl-passthrough", Masquerade: "kubectl"},
+		{Kind: annotation.KindValidation, Name: "kubectl-passthrough", Script: ":"},
+		{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+		{Kind: annotation.KindExternal, Script: `__start_kubectl() {
+    local prefix="${COMP_LINE:0:COMP_POINT}"
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=()
+    if [[ "$prefix" == "kubectl get secret -n ku" && "$cur" == "ku" && $COMP_CWORD -eq 4 ]]; then
+        COMPREPLY+=("kube-public" "kube-system")
+    elif [[ "$prefix" == "kubectl get secret -n " && $COMP_CWORD -eq 4 ]]; then
+        COMPREPLY+=("default" "kube-public" "kube-system")
+    else
+        COMPREPLY+=("__BAD_PREFIX__:$prefix" "__BAD_CUR__:$cur" "__BAD_CWORD__:$COMP_CWORD")
+    fi
+}
+complete -F __start_kubectl kubectl`},
+	}
+
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+	t.Run("mid-line partial token preserves COMP_POINT before trailing args", func(t *testing.T) {
+		line := "k get secret -n ku test"
+		point := len("k get secret -n ku")
+		_, replies := runBashCompletionAtPoint(t, scriptPath, "_k_completion", line, point, `k get secret -n ku test`, 4, "")
+		if strings.Join(replies, ",") != "kube-public,kube-system" {
+			t.Fatalf("expected namespace completions at mid-line cursor, got %#v", replies)
+		}
+	})
+
+	t.Run("mid-line empty word before trailing args preserves COMP_POINT", func(t *testing.T) {
+		line := "k get secret -n test"
+		point := len("k get secret -n ")
+		_, replies := runBashCompletionAtPoint(t, scriptPath, "_k_completion", line, point, `k get secret -n test`, 4, "")
+		if strings.Join(replies, ",") != "default,kube-public,kube-system" {
+			t.Fatalf("expected namespace completions on empty mid-line slot, got %#v", replies)
+		}
+	})
 }
 
 func TestGenerate_WildcardFallbackStdout_IsCapturedAndPrintedInColumns(t *testing.T) {
@@ -373,6 +421,327 @@ func TestGenerate_RuntimeModes(t *testing.T) {
 		script := out.String()
 		if strings.Contains(script, "_shgen_complete()") || strings.Contains(script, "source ") {
 			t.Fatalf("did not expect runtime engine or source in RuntimeOmit mode:\n%s", script)
+		}
+	})
+}
+
+func TestIsVersionSatisfied(t *testing.T) {
+	cases := []struct {
+		loaded string
+		target string
+		want   bool
+	}{
+		{"", "v1.0.0", false},
+		{"v1.0.0", "v1.0.0", true},
+		{"v1.0.1", "v1.0.0", true},
+		{"v1.0.10", "v1.0.9", true},
+		{"v1.0.9", "v1.0.10", false},
+		{"v1.1.0", "v1.0.9", true},
+		{"v1.0.9", "v1.1.0", false},
+		{"v2.0.0", "v1.9.9", true},
+		{"v1.9.9", "v2.0.0", false},
+		{"dev+aaaa1111", "dev+aaaa1111", true},
+		{"dev+aaaa1111", "dev+bbbb2222", false},
+		{"dev+aaaa1111", "v1.0.0", false},
+		{"v1.0.0", "dev+aaaa1111", false},
+		{"invalid", "v1.0.0", false},
+	}
+	for _, tc := range cases {
+		if got := IsVersionSatisfied(tc.loaded, tc.target); got != tc.want {
+			t.Errorf("IsVersionSatisfied(%q, %q) = %v, want %v", tc.loaded, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestGenerate_RuntimeVersionGuard_BashBehavior(t *testing.T) {
+	origVersion := Version
+	t.Cleanup(func() { Version = origVersion })
+
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "mini"},
+	}
+
+	writeVersioned := func(ver string) string {
+		Version = ver
+		return generateScriptFile(t, anns, Options{ProgramName: "mini", RuntimeMode: RuntimeEmbed})
+	}
+
+	s100 := writeVersioned("v1.0.0")
+	s109 := writeVersioned("v1.0.9")
+	s1010 := writeVersioned("v1.0.10")
+	s200 := writeVersioned("v2.0.0")
+	sDev1 := writeVersioned("dev+11111111")
+	sDev2 := writeVersioned("dev+22222222")
+
+	runBash := func(script string) string {
+		t.Helper()
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-u", "-c", script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed: %v\noutput:\n%s", err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("upgrades pre-versioned runtime", func(t *testing.T) {
+		got := runBash(fmt.Sprintf(`
+_shgen_complete() { echo "OLD"; }
+source %q
+printf "%%s|%%s" "$_shgen_engine_version" "$(declare -f _shgen_complete | grep -c OLD || true)"
+`, s100))
+		if got != "v1.0.0|0" {
+			t.Fatalf("got %q, want %q", got, "v1.0.0|0")
+		}
+	})
+
+	t.Run("upgrades older semver including multi-digit patch", func(t *testing.T) {
+		got := runBash(fmt.Sprintf(`
+source %q
+_shgen_complete() { echo "MARKER_109"; }
+source %q
+printf "%%s|%%s" "$_shgen_engine_version" "$(declare -f _shgen_complete | grep -c MARKER_109 || true)"
+`, s109, s1010))
+		if got != "v1.0.10|0" {
+			t.Fatalf("got %q, want %q", got, "v1.0.10|0")
+		}
+	})
+
+	t.Run("does not downgrade newer semver", func(t *testing.T) {
+		got := runBash(fmt.Sprintf(`
+source %q
+_shgen_complete() { echo "MARKER_200"; }
+source %q
+printf "%%s|%%s" "$_shgen_engine_version" "$(declare -f _shgen_complete | grep -c MARKER_200 || true)"
+`, s200, s100))
+		if got != "v2.0.0|1" {
+			t.Fatalf("got %q, want %q", got, "v2.0.0|1")
+		}
+	})
+
+	t.Run("skips reload when same version is already loaded", func(t *testing.T) {
+		got := runBash(fmt.Sprintf(`
+source %q
+_shgen_complete() { echo "MARKER_SAME"; }
+source %q
+printf "%%s|%%s" "$_shgen_engine_version" "$(declare -f _shgen_complete | grep -c MARKER_SAME || true)"
+`, s1010, s1010))
+		if got != "v1.0.10|1" {
+			t.Fatalf("got %q, want %q", got, "v1.0.10|1")
+		}
+	})
+
+	t.Run("reloads in place for different dev hashes", func(t *testing.T) {
+		got := runBash(fmt.Sprintf(`
+source %q
+_shgen_complete() { echo "MARKER_DEV1"; }
+source %q
+printf "%%s|%%s" "$_shgen_engine_version" "$(declare -f _shgen_complete | grep -c MARKER_DEV1 || true)"
+`, sDev1, sDev2))
+		if got != "dev+22222222|0" {
+			t.Fatalf("got %q, want %q", got, "dev+22222222|0")
+		}
+	})
+}
+
+func TestGenerate_InteractiveLegend_FlushAndClearHooks(t *testing.T) {
+	anns := []annotation.Annotation{
+		{Kind: annotation.KindModule, Name: "mini"},
+	}
+	scriptPath := generateScriptFile(t, anns, Options{ProgramName: "mini", RuntimeMode: RuntimeEmbed})
+
+	runBash := func(body string) string {
+		t.Helper()
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-c", body)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed: %v\noutput:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+
+	t.Run("line width expands 8-column tab stops", func(t *testing.T) {
+		out := strings.TrimSpace(runBash(fmt.Sprintf(`
+source %q
+_shgen_line_width "plain" w1
+_shgen_line_width $'  [tab]\tShow contextual help' w2
+_shgen_line_width $'12345678\tx' w3
+printf '%%d|%%d|%%d' "$w1" "$w2" "$w3"
+`, scriptPath)))
+		if out != "5|28|17" {
+			t.Fatalf("got widths %q, want %q", out, "5|28|17")
+		}
+	})
+
+	t.Run("flush renders inline below prompt when legend fits viewport without touching PS0", func(t *testing.T) {
+		out := runBash(fmt.Sprintf(`
+source %q
+PS0="[USER_PS0]"
+COMP_LINE="mini "
+COLUMNS=40
+LINES=10
+legend_buf=$'\nline1\n12345678901234567890123456789012345678901\nline3\n'
+_shgen_flush_legend
+printf '|ACTIVE=%%d|PS0=%%s|HOOKS=%%d' "$_shgen_legend_active" "$PS0" "$_shgen_hooks_installed"
+unset COMP_LINE
+printf '|AFTER_CMD_ACTIVE=%%d' "$_shgen_legend_active"
+`, scriptPath))
+		// line1 (1 row) + 41-char line at 40 cols (2 rows) + line3 (1 row) = 4 rows.
+		if !strings.Contains(out, "\x1b[J") {
+			t.Fatalf("expected inline erase-below sequence, got: %q", out)
+		}
+		if !strings.Contains(out, "\x1b[4A\r") {
+			t.Fatalf("expected cursor-up 4 rows accounting for wrapped line, got: %q", out)
+		}
+		if !strings.Contains(out, "|ACTIVE=1|PS0=[USER_PS0]|HOOKS=1") {
+			t.Fatalf("expected active inline legend, untouched PS0, and temporary hooks installed, got: %q", out)
+		}
+		if !strings.Contains(out, "\x1b[J|AFTER_CMD_ACTIVE=0") {
+			t.Fatalf("expected DEBUG trap to clear legend right before user command after COMP_LINE ends, got: %q", out)
+		}
+	})
+
+	t.Run("flush truncates oversized legend on first tab and expands full on second tab", func(t *testing.T) {
+		out := runBash(fmt.Sprintf(`
+source %q
+COMP_LINE="mini "
+COMP_POINT=5
+COLUMNS=80
+LINES=6
+legend_buf=$'\nline1\nline2\nline3\nline4\nline5\nline6\n'
+
+# First tab: truncates to LINES-2 (4 rows: 3 content + 1 footer) and stays inline.
+_shgen_flush_legend
+printf '|T1_ACTIVE=%%d|T1_KEY=%%s|' "$_shgen_legend_active" "${_shgen_trunc_key-UNSET}"
+
+# Second tab at same COMP_LINE:COMP_POINT: expands full legend and switches to scrollable fallback.
+_shgen_flush_legend
+printf '|T2_ACTIVE=%%d|T2_KEY=%%s' "$_shgen_legend_active" "${_shgen_trunc_key-UNSET}"
+`, scriptPath))
+		if !strings.Contains(out, "... (+3 more lines — press [tab] again for full output)\x1b[4A\r") {
+			t.Fatalf("expected truncated inline footer with 4-row cursor-up on first tab, got: %q", out)
+		}
+		if !strings.Contains(out, "|T1_ACTIVE=1|T1_KEY=mini :5|") {
+			t.Fatalf("expected active truncated legend and truncation key on first tab, got: %q", out)
+		}
+		if !strings.Contains(out, "line1\nline2\nline3\nline4\nline5\nline6\n") {
+			t.Fatalf("expected full legend printed on second tab, got: %q", out)
+		}
+		if !strings.Contains(out, "|T2_ACTIVE=0|T2_KEY=UNSET") {
+			t.Fatalf("expected scrollable fallback and cleared truncation key on second tab, got: %q", out)
+		}
+	})
+
+	t.Run("finish interactive suppresses below-prompt output for single completed match", func(t *testing.T) {
+		out := runBash(fmt.Sprintf(`
+source %q
+COMP_LINE="mini se"
+COMP_POINT=7
+COLUMNS=80
+LINES=24
+interactive_tty=1
+printed=1
+legend_buf=$'\n     secret\t(A secret command)\n'
+COMPREPLY=("secret")
+_shgen_legend_active=1
+_shgen_finish_interactive
+printf 'ACTIVE=%%d|KEY=%%s' "$_shgen_legend_active" "${_shgen_trunc_key-UNSET}"
+`, scriptPath))
+		if strings.Contains(out, "secret") {
+			t.Fatalf("did not expect single completed suggestion to be printed below prompt, got: %q", out)
+		}
+		if !strings.Contains(out, "ACTIVE=0|KEY=UNSET") {
+			t.Fatalf("expected legend to remain inactive on unique match, got: %q", out)
+		}
+	})
+
+	t.Run("file and validation completions buffer below-prompt suggestions when multiple matches", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o755); err != nil {
+			t.Fatalf("mkdir subdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("a"), 0o644); err != nil {
+			t.Fatalf("write alpha.txt: %v", err)
+		}
+
+		out := runBash(fmt.Sprintf(`
+source %q
+cd %q
+interactive_tty=1
+legend_buf=""
+printed=0
+cur="" cur_raw="" cur_quote=""
+_shgen_complete_value file ""
+printf 'FILE_PRINTED=%%d|FILE_BUF=<%%s>\n' "$printed" "$legend_buf"
+
+_mock_val() { printf '%%s\n' 'test\ dir\ 1/' 'test\ dir\ 2/'; }
+legend_buf=""
+printed=0
+cur="test" cur_raw="test" cur_quote=""
+_shgen_complete_value _mock_val "nospace"
+printf 'VAL_PRINTED=%%d|VAL_BUF=<%%s>\n' "$printed" "$legend_buf"
+`, scriptPath, dir))
+		if !strings.Contains(out, "FILE_PRINTED=1|") || !strings.Contains(out, "alpha.txt") || !strings.Contains(out, "subdir/") {
+			t.Fatalf("expected interactive file completion to buffer sorted basenames with dir slash:\n%s", out)
+		}
+		if !strings.Contains(out, "VAL_PRINTED=1|") || !strings.Contains(out, "test dir 1/") || !strings.Contains(out, "test dir 2/") {
+			t.Fatalf("expected interactive validation completion to buffer human-readable candidates:\n%s", out)
+		}
+	})
+
+	t.Run("self-reverting hooks restore unset, empty, string, and array PROMPT_COMMAND, DEBUG trap, PS0, and exit status", func(t *testing.T) {
+		out := strings.TrimSpace(runBash(fmt.Sprintf(`
+source %q
+
+# 1. Unset PROMPT_COMMAND + unset PS0
+unset PROMPT_COMMAND PS0
+_shgen_legend_active=1
+_shgen_install_clear_hooks
+(exit 13)
+eval "$PROMPT_COMMAND" >/dev/null
+printf 'UNSET_RC=%%d|PC=%%s|DBG=%%s|PS0=%%s|VARS=%%s\n' \
+    "$?" "$(declare -p PROMPT_COMMAND 2>/dev/null || echo UNSET)" \
+    "$(trap -p DEBUG)" "${PS0-UNSET}" "$(compgen -v _shgen_ | sort | tr '\n' ',')"
+
+# 2. Empty string PROMPT_COMMAND + custom PS0
+PROMPT_COMMAND=""
+PS0="KEEP_PS0"
+_shgen_legend_active=1
+_shgen_install_clear_hooks
+eval "$PROMPT_COMMAND" >/dev/null
+printf 'EMPTY_PC=%%s|PS0=%%s|DBG=%%s\n' "$(declare -p PROMPT_COMMAND)" "$PS0" "$(trap -p DEBUG)"
+
+# 3. Non-empty string PROMPT_COMMAND preserves user hook and $?
+user_hook() { printf 'USER_RC=%%d;' "$?"; }
+PROMPT_COMMAND="user_hook"
+_shgen_legend_active=1
+_shgen_install_clear_hooks
+(exit 19)
+eval "$PROMPT_COMMAND"
+printf 'STR_PC=%%s|DBG=%%s\n' "$PROMPT_COMMAND" "$(trap -p DEBUG)"
+
+# 4. Array PROMPT_COMMAND restores exact array and preserves $?
+h1() { local r=$?; printf 'H1=%%d;' "$r"; return $r; }
+h2() { printf 'H2=%%d;' "$?"; }
+unset PROMPT_COMMAND
+PROMPT_COMMAND=(h1 h2)
+_shgen_legend_active=1
+_shgen_install_clear_hooks
+(exit 27)
+for _elem in "${PROMPT_COMMAND[@]}"; do
+    eval "$_elem"
+done
+printf 'ARR_PC=%%s|DBG=%%s|VARS=%%s\n' \
+    "${PROMPT_COMMAND[*]}" "$(trap -p DEBUG)" "$(compgen -v _shgen_ | sort | tr '\n' ',')"
+`, scriptPath)))
+		for _, want := range []string{
+			"UNSET_RC=13|PC=UNSET|DBG=|PS0=UNSET|VARS=_shgen_engine_loaded,_shgen_engine_version,",
+			`EMPTY_PC=declare -- PROMPT_COMMAND=""|PS0=KEEP_PS0|DBG=`,
+			"USER_RC=19;STR_PC=user_hook|DBG=",
+			"H1=27;H2=27;ARR_PC=h1 h2|DBG=|VARS=_shgen_engine_loaded,_shgen_engine_version,",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in output:\n%s", want, out)
+			}
 		}
 	})
 }
