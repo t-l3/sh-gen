@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"unicode/utf8"
 
 	"github.com/t-l3/sh-gen/internal/annotation"
 )
@@ -40,6 +41,7 @@ type Options struct {
 	UseSemanticGroups bool
 	RuntimeMode       RuntimeMode // defaults to RuntimeEmbed when empty
 	RuntimePath       string      // required when RuntimeMode == RuntimeSource
+	LegendColumns     int         // optional terminal width for fallback legend rendering (defaults to 80)
 }
 
 // Result describes metadata about the generated completion script.
@@ -47,6 +49,7 @@ type Result struct {
 	ProgramName    string
 	FuncName       string
 	CompletionFunc string
+	TopLevelLegend string
 }
 
 // RuntimeScript returns the standalone shared sh-gen bash runtime script
@@ -146,6 +149,7 @@ func Generate(w io.Writer, annotations []annotation.Annotation, opts Options) (R
 		ProgramName:    data.ProgramName,
 		FuncName:       data.FuncName,
 		CompletionFunc: "_" + data.FuncName + "_completion",
+		TopLevelLegend: renderTopLevelLegend(data, opts.LegendColumns),
 	}, nil
 }
 
@@ -690,4 +694,115 @@ func packOpts(repeatable, noSpace bool) string {
 		opts = append(opts, "nospace")
 	}
 	return strings.Join(opts, ",")
+}
+
+// renderTopLevelLegend renders the root node's help legend in pure Go using the
+// same layout as runtime.bash, serving as a fallback when bash is unavailable.
+func renderTopLevelLegend(data scriptData, cols int) string {
+	var root *nodeSpec
+	for i := range data.Nodes {
+		if data.Nodes[i].Path == "" {
+			root = &data.Nodes[i]
+			break
+		}
+	}
+	if root == nil {
+		return ""
+	}
+
+	var b strings.Builder
+	printed := false
+
+	if root.Description != "" {
+		fmt.Fprintf(&b, "\n%s - %s\n\n  [tab]\tShow contextual help\n", root.Name, root.Description)
+		printed = true
+	}
+
+	showGroup := func(header string, display []string) {
+		if len(display) == 0 {
+			return
+		}
+		if data.UseSemanticGroups && header != "" {
+			fmt.Fprintf(&b, "\n%s\n", header)
+			printed = true
+		}
+		if !printed {
+			b.WriteByte('\n')
+			printed = true
+		}
+		printColumns(&b, display, cols)
+	}
+
+	if len(root.SubModules) > 0 {
+		display := make([]string, 0, len(root.SubModules))
+		for _, m := range root.SubModules {
+			display = append(display, fmt.Sprintf("%*s\t(%s)", data.MaxOptWidth, m.Name, m.Description))
+		}
+		showGroup("Available modules:", display)
+	}
+
+	if len(root.Commands) > 0 {
+		display := make([]string, 0, len(root.Commands))
+		for _, c := range root.Commands {
+			display = append(display, fmt.Sprintf("%*s\t(%s)", data.MaxOptWidth, c.Name, c.Description))
+		}
+		showGroup("Available commands:", display)
+	}
+
+	if len(root.Flags) > 0 {
+		display := make([]string, 0, len(root.Flags))
+		for _, f := range root.Flags {
+			label := f.Name
+			if f.Name != "" && f.Alternate != "" {
+				label = f.Name + ", " + f.Alternate
+			} else if label == "" {
+				label = f.Alternate
+			}
+			display = append(display, fmt.Sprintf("%*s\t(%s)", data.MaxOptWidth, label, f.Description))
+		}
+		showGroup("Available arguments:", display)
+	}
+
+	return b.String()
+}
+
+func printColumns(b *strings.Builder, items []string, cols int) {
+	if cols <= 0 {
+		cols = 80
+	}
+
+	maxLen := 0
+	for _, item := range items {
+		if n := utf8.RuneCountInString(item); n > maxLen {
+			maxLen = n
+		}
+	}
+	if maxLen == 0 {
+		return
+	}
+
+	colWidth := maxLen + 2
+	colCount := cols / colWidth
+	if colCount < 1 {
+		colCount = 1
+	}
+
+	count := len(items)
+	rowCount := (count + colCount - 1) / colCount
+	for r := 0; r < rowCount; r++ {
+		for c := 0; c < colCount; c++ {
+			idx := c*rowCount + r
+			if idx >= count {
+				continue
+			}
+			item := items[idx]
+			b.WriteString(item)
+			if c < colCount-1 && idx+rowCount < count {
+				if pad := colWidth - utf8.RuneCountInString(item); pad > 0 {
+					b.WriteString(strings.Repeat(" ", pad))
+				}
+			}
+		}
+		b.WriteByte('\n')
+	}
 }

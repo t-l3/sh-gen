@@ -4,6 +4,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -430,4 +431,119 @@ func TestRun_SilentSuppressesStdoutButInstallStillWritesFiles(t *testing.T) {
 	if !strings.Contains(string(stored), "complete -F _my_tool_completion my-tool") {
 		t.Fatalf("expected stored script to be generated, got:\n%s", string(stored))
 	}
+}
+
+func captureStderr(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating stderr pipe: %v", err)
+	}
+	os.Stderr = w
+
+	runErr := fn()
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("closing stderr writer: %v", err)
+	}
+	os.Stderr = oldStderr
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("reading captured stderr: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("closing stderr reader: %v", err)
+	}
+
+	return string(out), runErr
+}
+
+func TestRun_WithoutBash_FallsBackToPureGoLegend(t *testing.T) {
+	tmpDir := t.TempDir()
+	input := filepath.Join(tmpDir, "cli.sh")
+	content := strings.Join([]string{
+		`# @` + `shgen module my-tool My friendly CLI`,
+		`# @` + `shgen module parent=my-tool ops Operations module`,
+		`# @` + `shgen command parent=my-tool deploy Deploy a service`,
+		`# @` + `shgen command parent=my-tool status Show status`,
+		`# @` + `shgen argument parent=my-tool alternate=-o complete=file --output Output path`,
+		`# @` + `shgen argument parent=my-tool --verbose Verbose logging`,
+	}, "\n")
+	if err := os.WriteFile(input, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing input file: %v", err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("_shgen_engine_loaded", "")
+
+	for _, tc := range []struct {
+		name string
+		cols string
+		args []string
+	}{
+		{name: "ungrouped 80 cols", cols: "80", args: []string{"-l", input}},
+		{name: "grouped 80 cols", cols: "80", args: []string{"-l", "-g", input}},
+		{name: "grouped 160 cols", cols: "160", args: []string{"-l", "-g", input}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("COLUMNS", tc.cols)
+
+			bashOut, err := captureStdout(t, func() error {
+				return runWithArgs(t, tc.args)
+			})
+			if err != nil {
+				t.Fatalf("run() with bash error = %v", err)
+			}
+
+			origLookPath := lookPath
+			lookPath = func(file string) (string, error) {
+				return "", exec.ErrNotFound
+			}
+			t.Cleanup(func() { lookPath = origLookPath })
+
+			fallbackOut, err := captureStdout(t, func() error {
+				return runWithArgs(t, tc.args)
+			})
+			if err != nil {
+				t.Fatalf("run() without bash error = %v", err)
+			}
+
+			if fallbackOut != bashOut {
+				t.Fatalf("pure-Go legend fallback differed from bash output:\n--- fallback ---\n%q\n--- bash ---\n%q", fallbackOut, bashOut)
+			}
+		})
+	}
+
+	t.Run("default invocation writes script to stdout and legend to stderr without bash", func(t *testing.T) {
+		t.Setenv("COLUMNS", "80")
+		origLookPath := lookPath
+		lookPath = func(file string) (string, error) {
+			return "", exec.ErrNotFound
+		}
+		t.Cleanup(func() { lookPath = origLookPath })
+
+		var stdout string
+		stderr, err := captureStderr(t, func() error {
+			var runErr error
+			stdout, runErr = captureStdout(t, func() error {
+				return runWithArgs(t, []string{"-g", input})
+			})
+			return runErr
+		})
+		if err != nil {
+			t.Fatalf("run() without bash error = %v", err)
+		}
+		if !strings.Contains(stdout, "complete -F _my_tool_completion my-tool") {
+			t.Fatalf("expected completion script on stdout, got:\n%s", stdout)
+		}
+		if !strings.Contains(stderr, "my-tool - My friendly CLI") ||
+			!strings.Contains(stderr, "Available modules:") ||
+			!strings.Contains(stderr, "Available commands:") ||
+			!strings.Contains(stderr, "Available arguments:") ||
+			!strings.Contains(stderr, "--output, -o") {
+			t.Fatalf("expected formatted legend on stderr, got:\n%s", stderr)
+		}
+	})
 }

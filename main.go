@@ -105,6 +105,8 @@ func run() error {
 		out = f
 	}
 
+	legendCols := legendColumns()
+
 	// Legend-only mode: render the top-level help legend directly to out.
 	if legendOnly {
 		var standalone bytes.Buffer
@@ -112,6 +114,7 @@ func run() error {
 			ProgramName:       overrideName,
 			UseSemanticGroups: semanticGroups,
 			RuntimeMode:       generator.RuntimeEmbed,
+			LegendColumns:     legendCols,
 		})
 		if err != nil {
 			return fmt.Errorf("generating completion script: %w", err)
@@ -137,6 +140,7 @@ func run() error {
 		ProgramName:       overrideName,
 		UseSemanticGroups: semanticGroups,
 		RuntimeMode:       runtimeMode,
+		LegendColumns:     legendCols,
 	})
 	if err != nil {
 		return fmt.Errorf("generating completion script: %w", err)
@@ -158,15 +162,16 @@ func run() error {
 	}
 
 	if !silent && !quiet {
-		// Legend generation runs in a fresh child bash shell, so ensure the
-		// script it sources includes the runtime engine even if stdout omitted it.
+		// Legend generation runs in a fresh child bash shell when bash is available,
+		// so ensure the script it sources includes the runtime engine even if stdout omitted it.
 		legendScript := generated.String()
-		if runtimeMode != generator.RuntimeEmbed {
+		if runtimeMode != generator.RuntimeEmbed && hasBash() {
 			var standalone bytes.Buffer
 			if _, err := generator.Generate(&standalone, allAnnotations, generator.Options{
 				ProgramName:       overrideName,
 				UseSemanticGroups: semanticGroups,
 				RuntimeMode:       generator.RuntimeEmbed,
+				LegendColumns:     legendCols,
 			}); err != nil {
 				return fmt.Errorf("generating legend completion script: %w", err)
 			}
@@ -315,9 +320,37 @@ complete -F %s %s
 `, lazyCompletionFunc, completionFunc, completionPath, completionFunc, lazyCompletionFunc, program)
 }
 
+var lookPath = exec.LookPath
+
+func hasBash() bool {
+	_, err := lookPath("bash")
+	return err == nil
+}
+
+func legendColumns() int {
+	cols, err := strconv.Atoi(strings.TrimSpace(os.Getenv("COLUMNS")))
+	if err != nil || cols <= 0 {
+		return 0
+	}
+	return cols
+}
+
 func printTopLevelLegend(dst io.Writer, script string, res generator.Result) error {
 	if res.CompletionFunc == "" || res.ProgramName == "" {
 		return fmt.Errorf("missing completion binding metadata")
+	}
+
+	bashPath, err := lookPath("bash")
+	if err != nil {
+		// Fall back to the pre-rendered pure-Go legend when bash is unavailable
+		// (e.g. inside a minimal scratch container).
+		if res.TopLevelLegend == "" {
+			return nil
+		}
+		if _, err := io.WriteString(dst, res.TopLevelLegend); err != nil {
+			return fmt.Errorf("writing legend output: %w", err)
+		}
+		return nil
 	}
 
 	tmp, err := os.CreateTemp("", "sh-gen-completion-*.bash")
@@ -338,9 +371,9 @@ func printTopLevelLegend(dst io.Writer, script string, res generator.Result) err
 	// First try with ~/.bashrc loaded at top-level scope so masqueraded external
 	// completions (e.g. kubectl) are discovered. If ~/.bashrc exits early or
 	// fails in non-interactive shells, fall back to a clean shell without it.
-	legendOutput, err := execLegendBash(tmpPath, res, true)
+	legendOutput, err := execLegendBash(bashPath, tmpPath, res, true)
 	if err != nil || len(legendOutput) == 0 {
-		cleanOutput, cleanErr := execLegendBash(tmpPath, res, false)
+		cleanOutput, cleanErr := execLegendBash(bashPath, tmpPath, res, false)
 		if cleanErr == nil && len(cleanOutput) > 0 {
 			legendOutput = cleanOutput
 			err = nil
@@ -359,7 +392,7 @@ func printTopLevelLegend(dst io.Writer, script string, res generator.Result) err
 	return nil
 }
 
-func execLegendBash(scriptPath string, res generator.Result, loadBashrc bool) ([]byte, error) {
+func execLegendBash(bashPath, scriptPath string, res generator.Result, loadBashrc bool) ([]byte, error) {
 	var rcBlock string
 	if loadBashrc {
 		rcBlock = `if [[ -r "$HOME/.bashrc" ]]; then
@@ -398,6 +431,6 @@ COMP_CWORD=1
 COMPREPLY=()
 _SHGEN_LEGEND_ONLY=1 %s`, rcBlock, scriptPath, res.ProgramName+" ", res.ProgramName, res.CompletionFunc)
 
-	cmd := exec.Command("bash", "--norc", "--noprofile", "-c", legendCommand)
+	cmd := exec.Command(bashPath, "--norc", "--noprofile", "-c", legendCommand)
 	return cmd.Output()
 }
