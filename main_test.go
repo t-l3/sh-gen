@@ -547,3 +547,199 @@ func TestRun_WithoutBash_FallsBackToPureGoLegend(t *testing.T) {
 		}
 	})
 }
+
+func TestIsTerminal(t *testing.T) {
+	if isTerminal(nil) {
+		t.Fatalf("expected isTerminal(nil) to be false")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if isTerminal(w) {
+		t.Fatalf("expected pipe not to be detected as a TTY")
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "out-*.sh")
+	if err != nil {
+		t.Fatalf("creating temp file: %v", err)
+	}
+	defer f.Close()
+	if isTerminal(f) {
+		t.Fatalf("expected regular file not to be detected as a TTY")
+	}
+}
+
+func TestRun_TTYStdoutBehavior(t *testing.T) {
+	tmpDir := t.TempDir()
+	input := filepath.Join(tmpDir, "cli.sh")
+	content := strings.Join([]string{
+		`# @` + `shgen module my-tool My friendly CLI`,
+		`# @` + `shgen command parent=my-tool deploy Deploy a service`,
+	}, "\n")
+	if err := os.WriteFile(input, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing input file: %v", err)
+	}
+
+	withTTY := func(t *testing.T, tty bool) {
+		t.Helper()
+		orig := isTerminal
+		isTerminal = func(*os.File) bool { return tty }
+		t.Cleanup(func() { isTerminal = orig })
+	}
+
+	runCaptured := func(t *testing.T, args []string) (string, string, error) {
+		t.Helper()
+		var stdout string
+		stderr, err := captureStderr(t, func() error {
+			var runErr error
+			stdout, runErr = captureStdout(t, func() error {
+				return runWithArgs(t, args)
+			})
+			return runErr
+		})
+		return stdout, stderr, err
+	}
+
+	t.Run("default TTY invocation prints commented hint to stdout and legend to stderr", func(t *testing.T) {
+		withTTY(t, true)
+		t.Setenv("HOME", t.TempDir())
+
+		stdout, stderr, err := runCaptured(t, []string{input})
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if stdout != ttyUsageHint {
+			t.Fatalf("expected TTY usage hint on stdout,\ngot:\n%q\nwant:\n%q", stdout, ttyUsageHint)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
+			if line != "" && !strings.HasPrefix(line, "#") {
+				t.Fatalf("expected every non-empty line of TTY output to be commented, got: %q", line)
+			}
+		}
+		if strings.Contains(stdout, "complete -F") {
+			t.Fatalf("did not expect generated script on TTY stdout, got:\n%s", stdout)
+		}
+		if !strings.Contains(stderr, "my-tool - My friendly CLI") || !strings.Contains(stderr, "deploy") {
+			t.Fatalf("expected top-level legend on stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("TTY with quiet suppresses legend but keeps commented hint on stdout", func(t *testing.T) {
+		withTTY(t, true)
+
+		stdout, stderr, err := runCaptured(t, []string{"-q", input})
+		if err != nil {
+			t.Fatalf("run() -q error = %v", err)
+		}
+		if stdout != ttyUsageHint {
+			t.Fatalf("expected TTY usage hint on stdout, got:\n%q", stdout)
+		}
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with --quiet, got:\n%q", stderr)
+		}
+	})
+
+	t.Run("TTY with silent suppresses all stdout and stderr output", func(t *testing.T) {
+		withTTY(t, true)
+
+		stdout, stderr, err := runCaptured(t, []string{"-s", input})
+		if err != nil {
+			t.Fatalf("run() -s error = %v", err)
+		}
+		if stdout != "" {
+			t.Fatalf("expected empty stdout with --silent, got:\n%q", stdout)
+		}
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with --silent, got:\n%q", stderr)
+		}
+	})
+
+	t.Run("TTY with --output writes full script to file and prints legend to stderr", func(t *testing.T) {
+		withTTY(t, true)
+		t.Setenv("HOME", t.TempDir())
+		outFile := filepath.Join(tmpDir, "out.comp.sh")
+
+		stdout, stderr, err := runCaptured(t, []string{"-o", outFile, input})
+		if err != nil {
+			t.Fatalf("run() -o error = %v", err)
+		}
+		if stdout != "" {
+			t.Fatalf("expected empty stdout when writing to --output, got:\n%q", stdout)
+		}
+		if !strings.Contains(stderr, "my-tool - My friendly CLI") {
+			t.Fatalf("expected top-level legend on stderr, got:\n%s", stderr)
+		}
+		written, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatalf("reading output file: %v", err)
+		}
+		if !strings.Contains(string(written), "complete -F _my_tool_completion my-tool") {
+			t.Fatalf("expected generated script in --output file, got:\n%s", string(written))
+		}
+	})
+
+	t.Run("TTY with --legend still prints legend to stdout", func(t *testing.T) {
+		withTTY(t, true)
+		t.Setenv("HOME", t.TempDir())
+
+		stdout, stderr, err := runCaptured(t, []string{"-l", input})
+		if err != nil {
+			t.Fatalf("run() -l error = %v", err)
+		}
+		if !strings.Contains(stdout, "my-tool - My friendly CLI") || !strings.Contains(stdout, "deploy") {
+			t.Fatalf("expected top-level legend on stdout for --legend, got:\n%s", stdout)
+		}
+		if stderr != "" {
+			t.Fatalf("expected empty stderr for --legend, got:\n%q", stderr)
+		}
+	})
+
+	t.Run("TTY with --install still installs files and prints hint on stdout", func(t *testing.T) {
+		withTTY(t, true)
+		tmpHome := filepath.Join(t.TempDir(), "home")
+		if err := os.MkdirAll(tmpHome, 0o755); err != nil {
+			t.Fatalf("creating temp home: %v", err)
+		}
+		t.Setenv("HOME", tmpHome)
+
+		stdout, _, err := runCaptured(t, []string{"-q", "-i", input})
+		if err != nil {
+			t.Fatalf("run() -i error = %v", err)
+		}
+		if stdout != ttyUsageHint {
+			t.Fatalf("expected TTY usage hint on stdout, got:\n%q", stdout)
+		}
+		storedPath := filepath.Join(tmpHome, ".config", "t-l3", "sh-gen", "my-tool.comp.sh")
+		stored, err := os.ReadFile(storedPath)
+		if err != nil {
+			t.Fatalf("reading installed completion file: %v", err)
+		}
+		if !strings.Contains(string(stored), "complete -F _my_tool_completion my-tool") {
+			t.Fatalf("expected installed completion script, got:\n%s", string(stored))
+		}
+	})
+
+	t.Run("non-TTY stdout writes generated script and legend to stderr", func(t *testing.T) {
+		withTTY(t, false)
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("_shgen_engine_loaded", "")
+
+		stdout, stderr, err := runCaptured(t, []string{input})
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		if !strings.Contains(stdout, "complete -F _my_tool_completion my-tool") {
+			t.Fatalf("expected generated script on non-TTY stdout, got:\n%s", stdout)
+		}
+		if strings.Contains(stdout, ttyUsageHint) {
+			t.Fatalf("did not expect TTY usage hint on non-TTY stdout")
+		}
+		if !strings.Contains(stderr, "my-tool - My friendly CLI") {
+			t.Fatalf("expected top-level legend on stderr, got:\n%s", stderr)
+		}
+	})
+}

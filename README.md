@@ -25,6 +25,8 @@ Available arguments:
 
 Inputs may be individual files or directories (directories are walked recursively, skipping hidden directories, `node_modules`, `vendor`, and binary files).
 
+By default, `sh-gen` only writes the generated script to `stdout` when no TTY is detected (for example when redirecting to a file or sourcing via process substitution). When invoked directly in an interactive TTY without `--output` or `--legend`, `stdout` prints a commented usage hint instead of dumping the script, while the top-level legend is still printed to `stderr` (unless suppressed with `--quiet` or `--silent`).
+
 Annotations can appear in any file — shell scripts, Go source, Python, plain text — anywhere a line contains `@shgen`. Lines that don't contain a recognised annotation are silently ignored. Any annotation can span multiple lines by ending lines with a trailing `\`; matching leading comment prefixes (`#`, `//`, `--`, `;`, `/*`, `*`) are automatically stripped on continuation lines.
 
 ## Annotations
@@ -199,19 +201,24 @@ Then wire passthrough behaviour with `validation` + `wildcard`:
 # @shgen argument parent=deploy                  --dry-run Print plan without deploying
 ```
 
-Generate and source the completion script (the root legend is printed to `stderr` by default, so `stdout` remains script-only and can be redirected/sourced safely):
+Generate and source the completion script (the root legend is printed to `stderr` by default, so redirected/sourced `stdout` remains script-only and safe to evaluate; invoking `sh-gen` directly on a TTY prints a commented usage hint to `stdout` instead):
 
 ```bash
-sh-gen -n my-tool -o my-tool-completion.bash my-tool.sh
-source my-tool-completion.bash
+# Source directly in the current shell:
+. <(sh-gen -n my-tool my-tool.sh)
+
+# Or write to a file (via redirection or --output) and source it:
+sh-gen -n my-tool my-tool.sh > my-tool.comp.sh
+# or: sh-gen -n my-tool -o my-tool-completion.bash my-tool.sh
+source my-tool.comp.sh
 my-tool # <TAB><TAB>
 ```
 
 Output control flags:
 
 - `--legend` / `-l`: print only the top-level help legend to `stdout` (useful directly in a script's `--help` handler, e.g. `sh-gen -l -g "$0"`).
-- `--quiet` / `-q`: suppress the root legend (`stderr`) while still emitting the completion script (`stdout` or `--output` file).
-- `--silent` / `-s`: suppress all non-error terminal output (both script output and legend output).
+- `--quiet` / `-q`: suppress the root legend (`stderr`) while still emitting `stdout` output (the completion script when redirected/sourced, or the commented hint on a TTY) or the `--output` file.
+- `--silent` / `-s`: suppress all non-error terminal output (both `stdout` script/hint output and `stderr` legend output).
 
 ### Shared Runtime Engine & `--install`
 

@@ -127,11 +127,13 @@ func run() error {
 		return nil
 	}
 
-	// When printing to stdout and the shared runtime engine is already loaded
-	// in the parent bash shell, omit re-printing the engine. Files written via
-	// --output always embed the runtime so they remain standalone.
+	stdoutIsTTY := outputFile == "" && isTerminal(os.Stdout)
+
+	// When printing to stdout (non-TTY) and the shared runtime engine is already
+	// loaded in the parent bash shell, omit re-printing the engine. Files written
+	// via --output always embed the runtime so they remain standalone.
 	runtimeMode := generator.RuntimeEmbed
-	if outputFile == "" && isEngineLoadedInParentShell() {
+	if outputFile == "" && !stdoutIsTTY && isEngineLoadedInParentShell() {
 		runtimeMode = generator.RuntimeOmit
 	}
 
@@ -147,8 +149,14 @@ func run() error {
 	}
 
 	if !silent {
-		if _, err := out.Write(generated.Bytes()); err != nil {
-			return fmt.Errorf("writing generated completion script: %w", err)
+		if stdoutIsTTY {
+			if _, err := io.WriteString(out, ttyUsageHint); err != nil {
+				return fmt.Errorf("writing TTY usage hint: %w", err)
+			}
+		} else {
+			if _, err := out.Write(generated.Bytes()); err != nil {
+				return fmt.Errorf("writing generated completion script: %w", err)
+			}
 		}
 	}
 
@@ -183,6 +191,25 @@ func run() error {
 	}
 
 	return nil
+}
+
+const ttyUsageHint = `# Redirect or source sh-gen to load or store generated script output
+# Examples:
+
+# sh-gen [annotated file] > generated.comp.sh # Redirect to file
+# sh-gen [annotated file] | cat # Print to terminal
+# . <(sh-gen [annotated file]) # Source in current shell
+`
+
+var isTerminal = func(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
 func isEngineLoadedInParentShell() bool {
