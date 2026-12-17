@@ -241,3 +241,37 @@ See [`example.txt`](.dev/example.txt) for a comprehensive multi-command annotati
 See [my example kubectl wrapper - `k`](.dev/k) for an example of a wrapper script with its own bash completion, in addition to handling the wrapped application's completion too.
 
 See [`cd-search.sh`](.dev/cd-search.sh) for a sourcable bash function example that searches across multiple root directories for a matching sub-path, with repeatable path/sub-path completion and alias completion support.
+
+## Agent Skills
+
+This repository includes two [Agent Skills](https://agentskills.io) under [`skills/`](skills/) that let coding agents generate `sh-gen` completions for existing CLIs with minimal, reviewable changes:
+
+- **[`shgen_annotate`](skills/shgen_annotate/SKILL.md)** — Reviews an existing CLI codebase and adds minimal, comment-only `@shgen` annotations directly alongside its CLI handling code (without altering executable code).
+- **[`shgen_produce`](skills/shgen_produce/SKILL.md)** — Reviews an existing CLI (via source code, `--help` output, man pages, or docs) and creates a standalone `.txt` file of `@shgen` annotations without touching the CLI's source files.
+
+Both skills inspect the CLI first, propose simple validations and a summary plan for your approval before making any edits, document `sh-gen` usage, and add a maintainer regeneration script so completions can be rebuilt after future CLI changes without needing an agent.
+
+### Installing the Skills
+
+Using the [`skills`](https://skills.sh) CLI (automatically installs into supported agents such as Antigravity, Claude Code, Codex, Cursor, and Gemini CLI):
+
+```bash
+npx skills add t-l3/sh-gen
+```
+
+Or copy either skill directory manually into your agent's skills folder:
+
+```bash
+# Project-local (shared via git; discovered by Antigravity, Codex, Cursor, Gemini CLI, etc.)
+cp -r skills/shgen_annotate skills/shgen_produce /path/to/your-repo/.agents/skills/
+
+# Global / user-level
+cp -r skills/shgen_annotate skills/shgen_produce ~/.agents/skills/
+```
+
+### Example Usage
+
+Once installed, prompt your coding agent inside the target CLI repository (or workspace):
+
+- *"Use `shgen_annotate` to add `sh-gen` completion annotations to this CLI."*
+- *"Use `shgen_produce` to create a standalone `sh-gen` annotation file for `my-cli`."*
