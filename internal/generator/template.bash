@@ -57,14 +57,14 @@ _{{ .FuncName }}_node() {
             {{- if .SubModules }}
             sub_modules=(
                 {{- range .SubModules }}
-                {{ bashQuote (packPair .Name .Description) }}
+                {{ bashQuote (packItem .) }}
                 {{- end }}
             )
             {{- end }}
             {{- if .Commands }}
             sub_commands=(
                 {{- range .Commands }}
-                {{ bashQuote (packPair .Name .Description) }}
+                {{ bashQuote (packItem .) }}
                 {{- end }}
             )
             {{- end }}
@@ -98,7 +98,7 @@ _{{ .FuncName }}_node() {
 }
 
 _{{ .FuncName }}_completion() {
-    _shgen_complete '_{{ .UpperFuncName }}' {{ if .UseSemanticGroups }}1{{ else }}0{{ end }} {{ .MaxOptWidth }} _{{ .FuncName }}_node{{ range .KnownPaths }} {{ bashQuote . }}{{ end }}
+    _shgen_complete --spec={{ .SpecVersion }} '_{{ .UpperFuncName }}' {{ if .UseSemanticGroups }}1{{ else }}0{{ end }} {{ .MaxOptWidth }} _{{ .FuncName }}_node{{ range .KnownPaths }} {{ bashQuote . }}{{ end }}
 }
 
 complete -F _{{ .FuncName }}_completion {{ .ProgramName }}

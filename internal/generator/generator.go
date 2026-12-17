@@ -19,6 +19,18 @@ import (
 	"github.com/t-l3/sh-gen/internal/annotation"
 )
 
+// SpecVersion is the declarative script-to-runtime ABI schema version emitted
+// in generated completion scripts via `_shgen_complete --spec=<N>`.
+//
+//   - v1 (implicit, no --spec flag): sub_modules/sub_commands are 'name|description'
+//   - v2 (--spec=2):                 sub_modules/sub_commands are 'name|opts|description'
+//
+// In all versions, `flags` ('name|alt|complete|opts|description') and
+// `positionals` ('pos|name|complete|opts|description') keep `opts` as a
+// comma-separated extensible token list and `description` as the final field so
+// free-form descriptions containing '|' remain intact.
+const SpecVersion = 2
+
 // Version is the semantic version of sh-gen (e.g. "v1.0.1"), optionally
 // injected at build time via:
 //
@@ -162,6 +174,7 @@ type scriptData struct {
 	RootDescription   string
 	UseSemanticGroups bool
 	MaxOptWidth       int
+	SpecVersion       int
 	RuntimeMode       RuntimeMode
 	RuntimePath       string
 	RuntimeVersion    string
@@ -181,6 +194,7 @@ type validationSpec struct {
 
 type itemSpec struct {
 	Name        string
+	Opts        string
 	Description string
 }
 
@@ -472,6 +486,7 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 		FuncName:          funcName,
 		UpperFuncName:     strings.ToUpper(funcName),
 		UseSemanticGroups: opts.UseSemanticGroups,
+		SpecVersion:       SpecVersion,
 		RuntimeMode:       runtimeMode,
 		RuntimePath:       opts.RuntimePath,
 		RuntimeVersion:    RuntimeVersion(),
@@ -762,8 +777,8 @@ var templateFuncs = template.FuncMap{
 	"bashQuote": func(s string) string {
 		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 	},
-	"packPair": func(name, desc string) string {
-		return name + "|" + desc
+	"packItem": func(it itemSpec) string {
+		return strings.Join([]string{it.Name, it.Opts, it.Description}, "|")
 	},
 	"packFlag": func(a argSpec) string {
 		return strings.Join([]string{a.Name, a.Alternate, a.Complete, packOpts(a.Repeatable, a.NoSpace), a.Description}, "|")

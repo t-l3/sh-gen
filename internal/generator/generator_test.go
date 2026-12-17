@@ -263,7 +263,7 @@ func TestGenerate_ComputesMaxOptWidthFromLongestDisplayLabel(t *testing.T) {
 	if _, err := Generate(&out, anns, Options{ProgramName: "k"}); err != nil {
 		t.Fatalf("Generate() error = %v", err)
 	}
-	if !strings.Contains(out.String(), `_shgen_complete '_K' 0 26 _k_node`) {
+	if !strings.Contains(out.String(), `_shgen_complete --spec=2 '_K' 0 26 _k_node`) {
 		t.Fatalf("expected max_opt_width 26 (len(\"--namespace-override, -n\")+2) in _shgen_complete call, got:\n%s", out.String())
 	}
 }
@@ -363,7 +363,7 @@ func TestGenerate_ProgramNameSelection(t *testing.T) {
 		if len(m) != 3 || m[2] != "custom" {
 			t.Fatalf("expected overridden program name 'custom', got %#v", m)
 		}
-		if !strings.Contains(script, "'deploy|deploy app'") {
+		if !strings.Contains(script, "'deploy||deploy app'") {
 			t.Fatalf("expected commands from original root module to be preserved under override:\n%s", script)
 		}
 	})
@@ -572,8 +572,9 @@ printf '%%d|%%d|%%d' "$w1" "$w2" "$w3"
 		}
 	})
 
-	t.Run("flush renders inline below prompt when legend fits viewport without touching PS0", func(t *testing.T) {
+	t.Run("flush renders inline below prompt without padding by default and without touching PS0", func(t *testing.T) {
 		out := runBash(fmt.Sprintf(`
+unset SHGEN_LEGEND_PADDING
 source %q
 PS0="[USER_PS0]"
 COMP_LINE="mini "
@@ -586,8 +587,8 @@ unset COMP_LINE
 printf '|AFTER_CMD_ACTIVE=%%d' "$_shgen_legend_active"
 `, scriptPath))
 		// line1 (1 row) + 41-char line at 40 cols (2 rows) + line3 (1 row) = 4 rows.
-		if !strings.Contains(out, "\x1b[J") {
-			t.Fatalf("expected inline erase-below sequence, got: %q", out)
+		if !strings.Contains(out, "\n\x1b[Jline1\n") {
+			t.Fatalf("expected inline erase-below directly followed by first line by default, got: %q", out)
 		}
 		if !strings.Contains(out, "\x1b[4A\r") {
 			t.Fatalf("expected cursor-up 4 rows accounting for wrapped line, got: %q", out)
@@ -600,9 +601,53 @@ printf '|AFTER_CMD_ACTIVE=%%d' "$_shgen_legend_active"
 		}
 	})
 
-	t.Run("flush truncates oversized legend on first tab and expands full on second tab", func(t *testing.T) {
+	t.Run("flush adds optional blank buffer row when SHGEN_LEGEND_PADDING is enabled and spare height exists", func(t *testing.T) {
 		out := runBash(fmt.Sprintf(`
 source %q
+SHGEN_LEGEND_PADDING=1
+COMP_LINE="mini "
+COLUMNS=40
+LINES=10
+legend_buf=$'\nline1\n12345678901234567890123456789012345678901\nline3\n'
+_shgen_flush_legend
+printf '|ACTIVE=%%d' "$_shgen_legend_active"
+`, scriptPath))
+		// 4 content rows + 1 blank buffer row = 5 rows total.
+		if !strings.Contains(out, "\n\x1b[J\nline1\n") {
+			t.Fatalf("expected inline erase-below followed by blank buffer row, got: %q", out)
+		}
+		if !strings.Contains(out, "\x1b[5A\r") {
+			t.Fatalf("expected cursor-up 5 rows (4 content + 1 blank buffer row), got: %q", out)
+		}
+		if !strings.Contains(out, "|ACTIVE=1") {
+			t.Fatalf("expected active inline legend, got: %q", out)
+		}
+	})
+
+	t.Run("flush omits optional blank buffer row when legend fills exact max height", func(t *testing.T) {
+		out := runBash(fmt.Sprintf(`
+source %q
+SHGEN_LEGEND_PADDING=1
+COMP_LINE="mini "
+COLUMNS=80
+LINES=6
+legend_buf=$'\nline1\nline2\nline3\nline4\n'
+_shgen_flush_legend
+printf '|ACTIVE=%%d' "$_shgen_legend_active"
+`, scriptPath))
+		// LINES=6 -> max_rows=4, total_rows=4 (no spare height): no blank buffer row and no truncation.
+		if !strings.Contains(out, "\n\x1b[Jline1\nline2\nline3\nline4\x1b[4A\r") {
+			t.Fatalf("expected exact-fit legend without blank buffer row and 4-row cursor-up, got: %q", out)
+		}
+		if !strings.Contains(out, "|ACTIVE=1") {
+			t.Fatalf("expected active inline legend, got: %q", out)
+		}
+	})
+
+	t.Run("flush truncates oversized legend on first tab without blank buffer row and expands full on second tab", func(t *testing.T) {
+		out := runBash(fmt.Sprintf(`
+source %q
+SHGEN_LEGEND_PADDING=1
 COMP_LINE="mini "
 COMP_POINT=5
 COLUMNS=80
@@ -617,8 +662,8 @@ printf '|T1_ACTIVE=%%d|T1_KEY=%%s|' "$_shgen_legend_active" "${_shgen_trunc_key-
 _shgen_flush_legend
 printf '|T2_ACTIVE=%%d|T2_KEY=%%s' "$_shgen_legend_active" "${_shgen_trunc_key-UNSET}"
 `, scriptPath))
-		if !strings.Contains(out, "... (+3 more lines — press [tab] again for full output)\x1b[4A\r") {
-			t.Fatalf("expected truncated inline footer with 4-row cursor-up on first tab, got: %q", out)
+		if !strings.Contains(out, "\n\x1b[Jline1\nline2\nline3\n... (+3 more lines — press [tab] again for full output)\x1b[4A\r") {
+			t.Fatalf("expected truncated inline legend without blank buffer row and 4-row cursor-up on first tab, got: %q", out)
 		}
 		if !strings.Contains(out, "|T1_ACTIVE=1|T1_KEY=mini :5|") {
 			t.Fatalf("expected active truncated legend and truncation key on first tab, got: %q", out)
@@ -845,6 +890,321 @@ complete -F __start_kubectl kubectl`},
 
 		if !strings.Contains(printed, "Additional completion:") {
 			t.Fatalf("expected fallback 'Additional completion:' header when masquerade is unset, got:\n%s", printed)
+		}
+	})
+}
+
+func TestGenerate_WildcardMasquerade_ConsistentMixedLegendFormatting(t *testing.T) {
+	// max_opt_width = len("--namespace, -n") + 2 = 17.
+	baseAnns := func(masqScript string) []annotation.Annotation {
+		return []annotation.Annotation{
+			{Kind: annotation.KindModule, Name: "k", Description: "kubectl wrapper"},
+			{Kind: annotation.KindCommand, Parent: "k", Name: "secret", Description: "Print secret values"},
+			{Kind: annotation.KindArgument, Parent: "secret", Name: "--namespace", Alternate: "-n", Description: "Target namespace"},
+			{Kind: annotation.KindWildcard, Parent: "k", Complete: "kubectl-passthrough", Masquerade: "kubectl"},
+			{Kind: annotation.KindValidation, Name: "kubectl-passthrough", Script: ":"},
+			{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+			{Kind: annotation.KindExternal, Script: masqScript + "\ncomplete -F __start_kubectl kubectl"},
+		}
+	}
+
+	t.Run("filtered mixed match without masquerade description aligns and tags masquerade source", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() { COMPREPLY=("set"); }`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k", UseSemanticGroups: true})
+
+		printed, replies := runBashCompletion(t, scriptPath, "_k_completion", "k se", "k se", 1, "export COLUMNS=120")
+
+		wantLocal := fmt.Sprintf("%17s\t(Print secret values)", "secret")
+		wantMasq := fmt.Sprintf("%17s\t(kubectl)", "set")
+		if !strings.Contains(printed, wantLocal) || !strings.Contains(printed, wantMasq) {
+			t.Fatalf("expected aligned local %q and masquerade %q, got:\n%q", wantLocal, wantMasq, printed)
+		}
+		if len(replies) != 2 {
+			t.Fatalf("expected 2 replies (set, secret), got %#v", replies)
+		}
+	})
+
+	t.Run("filtered mixed match retains Cobra-style masquerade descriptions and aligns to max_opt_width", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() {
+    COMPREPLY=(
+        "scale  (Set a new size for a deployment)"
+        "set    (Set specific features on objects)"
+    )
+}`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k", UseSemanticGroups: true})
+
+		printed, _ := runBashCompletion(t, scriptPath, "_k_completion", "k s", "k s", 1, "export COLUMNS=120")
+
+		for _, want := range []string{
+			fmt.Sprintf("%17s\t(Print secret values)", "secret"),
+			fmt.Sprintf("%17s\t(Set a new size for a deployment)", "scale"),
+			fmt.Sprintf("%17s\t(Set specific features on objects)", "set"),
+		} {
+			if !strings.Contains(printed, want) {
+				t.Fatalf("expected %q in mixed legend output, got:\n%q", want, printed)
+			}
+		}
+	})
+
+	t.Run("filtered mixed match with plain wildcard omits source tag but stays aligned", func(t *testing.T) {
+		anns := []annotation.Annotation{
+			{Kind: annotation.KindModule, Name: "k", Description: "wrapper"},
+			{Kind: annotation.KindCommand, Parent: "k", Name: "secret", Description: "Print secret values"},
+			{Kind: annotation.KindWildcard, Parent: "k", Complete: "extra"},
+			{Kind: annotation.KindValidation, Name: "extra", Script: `printf '%s\n' set`},
+			{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+		}
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+		// max_opt_width = len("secret") + 2 = 8.
+		printed, _ := runBashCompletion(t, scriptPath, "_k_completion", "k se", "k se", 1, "export COLUMNS=120")
+
+		wantLocal := fmt.Sprintf("%8s\t(Print secret values)", "secret")
+		wantWild := fmt.Sprintf("%8s\n", "set")
+		if !strings.Contains(printed, wantLocal) || !strings.Contains(printed, wantWild) {
+			t.Fatalf("expected aligned %q and %q, got:\n%q", wantLocal, wantWild, printed)
+		}
+	})
+
+	t.Run("empty tab with plain masquerade items keeps compact grid and separates from local items when ungrouped", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() { COMPREPLY=(apply get pods); }`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k", UseSemanticGroups: false})
+
+		printed, _ := runBashCompletion(t, scriptPath, "_k_completion", "k ", `k ""`, 1, "export COLUMNS=120")
+
+		if strings.Contains(printed, "(kubectl)") {
+			t.Fatalf("did not expect per-item (kubectl) tags on unfiltered compact grid, got:\n%s", printed)
+		}
+		if !strings.Contains(printed, "(Print secret values)\n\napply") {
+			t.Fatalf("expected blank separator between local rows and compact grid when ungrouped, got:\n%q", printed)
+		}
+	})
+
+	t.Run("empty tab with Cobra-style masquerade descriptions aligns under Completion header", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() {
+    COMPREPLY=(
+        "annotate       (Update the annotations on a resource)"
+        "api-resources  (Print the supported API resources)"
+    )
+}`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k", UseSemanticGroups: true})
+
+		printed, _ := runBashCompletion(t, scriptPath, "_k_completion", "k ", `k ""`, 1, "export COLUMNS=120")
+
+		for _, want := range []string{
+			"Completion for kubectl:\n",
+			fmt.Sprintf("%17s\t(Update the annotations on a resource)", "annotate"),
+			fmt.Sprintf("%17s\t(Print the supported API resources)", "api-resources"),
+		} {
+			if !strings.Contains(printed, want) {
+				t.Fatalf("expected %q in empty-tab legend output, got:\n%q", want, printed)
+			}
+		}
+	})
+
+	t.Run("wildcard-only with Cobra descriptions widens alignment for long names and keeps flags after values", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() {
+    COMPREPLY=(
+        "--dry-run            (Must be none, server, or client)"
+        "poddisruptionbudget  (Create a pod disruption budget)"
+        "job                  (Create a job)"
+    )
+}`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k", UseSemanticGroups: true})
+
+		printed, _ := runBashCompletion(t, scriptPath, "_k_completion", "k create ", `k create ""`, 2, "export COLUMNS=120")
+
+		// len("poddisruptionbudget") = 19 -> align_w = 21 (> max_opt_width 17).
+		wantPDB := fmt.Sprintf("%21s\t(Create a pod disruption budget)", "poddisruptionbudget")
+		wantJob := fmt.Sprintf("%21s\t(Create a job)", "job")
+		wantFlag := fmt.Sprintf("%21s\t(Must be none, server, or client)", "--dry-run")
+		for _, want := range []string{wantPDB, wantJob, wantFlag} {
+			if !strings.Contains(printed, want) {
+				t.Fatalf("expected %q in wildcard-only legend, got:\n%q", want, printed)
+			}
+		}
+		if strings.Index(printed, wantFlag) < strings.Index(printed, wantJob) {
+			t.Fatalf("expected flags after values, got:\n%s", printed)
+		}
+	})
+
+	t.Run("parse wildcard item handles tab-separated, Cobra-style, and avoids false-matching plain filenames", func(t *testing.T) {
+		anns := baseAnns(`__start_kubectl() { :; }`)
+		scriptPath := generateScriptFile(t, anns, Options{ProgramName: "k"})
+
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-c", fmt.Sprintf(`
+source %q
+_shgen_parse_wildcard_item $'scale\tSet size' n1 d1
+_shgen_parse_wildcard_item $'  set\t(Set features)' n2 d2
+_shgen_parse_wildcard_item 'api-versions  (Print versions (v1, v2))' n3 d3
+_shgen_parse_wildcard_item 'my file (1)' n4 d4
+printf '1=%%s|%%s\n2=%%s|%%s\n3=%%s|%%s\n4=%%s|%%s\n' "$n1" "$d1" "$n2" "$d2" "$n3" "$d3" "$n4" "$d4"
+`, scriptPath))
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed: %v\n%s", err, string(raw))
+		}
+		want := "1=scale|Set size\n2=set|Set features\n3=api-versions|Print versions (v1, v2)\n4=my file (1)|\n"
+		if string(raw) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(raw), want)
+		}
+	})
+}
+
+func TestGenerate_RuntimeABI_BackwardsAndForwardsCompatibility(t *testing.T) {
+	runtimeFile := filepath.Join(t.TempDir(), "sh-gen.runtime.sh")
+	if err := os.WriteFile(runtimeFile, []byte(RuntimeScript()), 0o644); err != nil {
+		t.Fatalf("writing runtime script: %v", err)
+	}
+
+	t.Run("legacy spec v1 script works alongside current spec v2 script in the same shell", func(t *testing.T) {
+		v2Script := generateScriptFile(t, []annotation.Annotation{
+			{Kind: annotation.KindModule, Name: "newcli", Description: "new CLI"},
+			{Kind: annotation.KindModule, Parent: "newcli", Name: "ops", Description: "Ops | module |"},
+			{Kind: annotation.KindCommand, Parent: "newcli", Name: "deploy", Description: "Deploy | app |"},
+			{Kind: annotation.KindArgument, Parent: "newcli", Name: "--flag", Alternate: "-f", Description: "Flag | desc |"},
+			{Kind: annotation.KindExternal, Script: bashCompWordsHelper()},
+		}, Options{ProgramName: "newcli", RuntimeMode: RuntimeOmit})
+
+		// Verbatim legacy v0.1.x (spec v1) completion script: omits --spec, uses
+		// 2-field 'name|description' in sub_modules/sub_commands, and omits newer node vars.
+		legacyScript := filepath.Join(t.TempDir(), "oldcli.comp.sh")
+		legacyBody := `#!/usr/bin/env bash
+_oldcli_val_envs() { printf 'dev\nprod\n'; }
+_oldcli_node() {
+    case "$1" in
+        '')
+            node_name='oldcli'
+            node_desc='legacy CLI'
+            sub_modules=(
+                'admin|Admin | ops |'
+            )
+            sub_commands=(
+                'run|Run | job |'
+            )
+            flags=(
+                '--env|-e|_oldcli_val_envs|repeat|Target | env |'
+            )
+            positionals=(
+                '1|target||repeat|Target | arg |'
+            )
+            ;;
+        *) return 1 ;;
+    esac
+}
+_oldcli_completion() {
+    _shgen_complete '_OLDCLI' 1 12 _oldcli_node '' 'admin' 'run'
+}
+complete -F _oldcli_completion oldcli
+`
+		if err := os.WriteFile(legacyScript, []byte(legacyBody), 0o644); err != nil {
+			t.Fatalf("writing legacy script: %v", err)
+		}
+
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-u", "-c", fmt.Sprintf(`
+source %q
+source %q
+source %q
+
+COMP_LINE="oldcli " COMP_POINT=7 COMP_WORDS=(oldcli "") COMP_CWORD=1 COMPREPLY=()
+_oldcli_completion
+printf '__OLD_REPLIES__:%%s\n' "${COMPREPLY[*]}"
+
+COMP_LINE="oldcli --env " COMP_POINT=13 COMP_WORDS=(oldcli --env "") COMP_CWORD=2 COMPREPLY=()
+_oldcli_completion
+printf '__OLD_VALS__:%%s\n' "${COMPREPLY[*]}"
+
+COMP_LINE="newcli " COMP_POINT=7 COMP_WORDS=(newcli "") COMP_CWORD=1 COMPREPLY=()
+_newcli_completion
+printf '__NEW_REPLIES__:%%s\n' "${COMPREPLY[*]}"
+`, runtimeFile, v2Script, legacyScript))
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed under set -u: %v\noutput:\n%s", err, string(raw))
+		}
+		out := string(raw)
+		for _, want := range []string{
+			"(Admin | ops |)",
+			"(Run | job |)",
+			"(Target | env |)",
+			"__OLD_REPLIES__:admin run --env -e",
+			"__OLD_VALS__:dev prod",
+			"(Ops | module |)",
+			"(Deploy | app |)",
+			"(Flag | desc |)",
+			"__NEW_REPLIES__:ops deploy --flag -f",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("expected %q in output:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("unknown future opts tokens and _shgen_complete flags are safely ignored", func(t *testing.T) {
+		futureScript := filepath.Join(t.TempDir(), "future.comp.sh")
+		futureBody := bashCompWordsHelper() + `
+_future_node() {
+    case "$1" in
+        '')
+            node_name='future'
+            node_desc='future CLI'
+            node_opts='future_node_flag,group=core'
+            sub_commands=(
+                'deploy|deprecated,group=ops|Deploy service'
+            )
+            flags=(
+                '--tag|-t||repeat,future_bool,hint=TAG|Image tag'
+            )
+            ;;
+        *) return 1 ;;
+    esac
+}
+_future_completion() {
+    _shgen_complete --spec=2 --future-flag=1 '_FUTURE' 0 12 _future_node '' 'deploy'
+}
+complete -F _future_completion future
+`
+		if err := os.WriteFile(futureScript, []byte(futureBody), 0o644); err != nil {
+			t.Fatalf("writing future script: %v", err)
+		}
+
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-u", "-c", fmt.Sprintf(`
+source %q
+source %q
+COMP_LINE="future --tag " COMP_POINT=13 COMP_WORDS=(future --tag "") COMP_CWORD=2 COMPREPLY=()
+_future_completion
+printf 'REPLIES=%%s\n' "${COMPREPLY[*]}"
+`, runtimeFile, futureScript))
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed under set -u: %v\noutput:\n%s", err, string(raw))
+		}
+		out := string(raw)
+		if !strings.Contains(out, "(Deploy service)") || !strings.Contains(out, "(Image tag)") || !strings.Contains(out, "REPLIES=deploy --tag -t") {
+			t.Fatalf("expected future script with unknown opts/flags to complete cleanly, got:\n%s", out)
+		}
+	})
+
+	t.Run("opt helpers parse boolean and key-value tokens cleanly under set -u", func(t *testing.T) {
+		cmd := exec.Command("bash", "--norc", "--noprofile", "-u", "-c", fmt.Sprintf(`
+source %q
+opts='repeat,group=admin,nospace,hint=FILE'
+_shgen_has_opt "$opts" repeat && r1=1 || r1=0
+_shgen_has_opt "$opts" nospace && r2=1 || r2=0
+_shgen_has_opt "$opts" rep && r3=1 || r3=0
+_shgen_has_opt "" repeat && r4=1 || r4=0
+_shgen_get_opt "$opts" group g1 && g1_ok=1 || g1_ok=0
+_shgen_get_opt "$opts" hint g2 && g2_ok=1 || g2_ok=0
+_shgen_get_opt "$opts" missing g3 && g3_ok=1 || g3_ok=0
+printf 'has=%%d,%%d,%%d,%%d|get=%%d:%%s,%%d:%%s,%%d:%%s\n' "$r1" "$r2" "$r3" "$r4" "$g1_ok" "$g1" "$g2_ok" "$g2" "$g3_ok" "$g3"
+`, runtimeFile))
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash failed: %v\n%s", err, string(raw))
+		}
+		want := "has=1,1,0,0|get=1:admin,1:FILE,0:\n"
+		if string(raw) != want {
+			t.Fatalf("got %q, want %q", string(raw), want)
 		}
 	})
 }

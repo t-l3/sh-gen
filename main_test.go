@@ -422,7 +422,7 @@ func TestRun_DirectoryScanning_RecursivelyScansTextAndSkipsHiddenAndBinary(t *te
 	if err != nil {
 		t.Fatalf("run() directory scan error = %v", err)
 	}
-	if !strings.Contains(stdout, "complete -F _proj_completion proj") || !strings.Contains(stdout, "'deploy|Deploy app'") {
+	if !strings.Contains(stdout, "complete -F _proj_completion proj") || !strings.Contains(stdout, "'deploy||Deploy app'") {
 		t.Fatalf("expected annotations from nested directory files, got:\n%s", stdout)
 	}
 	if strings.Contains(stdout, "secret-cmd") || strings.Contains(stdout, "bin-cmd") {

@@ -114,9 +114,12 @@ _shgen_install_clear_hooks() {
 }
 
 # Flush buffered interactive legend below the prompt line when it fits in the
-# terminal viewport, returning the cursor to the prompt line above. When taller
-# than the terminal, truncates inline on the first <TAB> and expands to normal
-# scrollable print-and-redraw-below on a repeated <TAB> at the same position.
+# terminal viewport, returning the cursor to the prompt line above. When
+# SHGEN_LEGEND_PADDING=1 (or true) and spare vertical space is available, leaves
+# one blank buffer row below the prompt so a single wrapped command line does
+# not overwrite the legend. When taller than the terminal, truncates inline on
+# the first <TAB> (using all available rows) and expands to normal scrollable
+# print-and-redraw-below on a repeated <TAB> at the same position.
 _shgen_flush_legend() {
     local cols="${COLUMNS:-}"
     [[ -z "$cols" || $cols -le 0 ]] && cols=$(tput cols 2>/dev/null)
@@ -153,7 +156,13 @@ _shgen_flush_legend() {
 
     if (( total_rows > 0 && total_rows <= max_rows )); then
         unset _shgen_trunc_key
-        printf '\n\e[J'
+        local pad_rows=0 _pad_opt="${SHGEN_LEGEND_PADDING:-0}"
+        if [[ "$_pad_opt" == 1 || "${_pad_opt,,}" == true ]] && (( total_rows < max_rows )); then
+            pad_rows=1
+            printf '\n\e[J\n'
+        else
+            printf '\n\e[J'
+        fi
         local idx last=$(( ${#lines[@]} - 1 ))
         for (( idx = 0; idx <= last; idx++ )); do
             if (( idx < last )); then
@@ -162,7 +171,7 @@ _shgen_flush_legend() {
                 printf '%s' "${lines[idx]}"
             fi
         done
-        printf '\e[%dA\r' "$total_rows"
+        printf '\e[%dA\r' $(( total_rows + pad_rows ))
         _shgen_legend_active=1
         bind '"\e[0n": redraw-current-line' 2>/dev/null
         printf '\e[5n'
@@ -281,14 +290,72 @@ _shgen_show_group() {
     _shgen_print_columns "$@"
 }
 
-# Match 'name|description' entries against $cur and display matching rows.
+# Check whether a comma-separated opts field contains a boolean token ($2).
+_shgen_has_opt() {
+    [[ ",$1," == *",$2,"* ]]
+}
+
+# Extract the value of a key=value token ($2) from a comma-separated opts field
+# ($1) into variable $3. Returns 0 if present, 1 otherwise.
+_shgen_get_opt() {
+    local _csv=",$1," _key="$2" _out_var="$3" _rest
+    if [[ "$_csv" == *",${_key}="* ]]; then
+        _rest="${_csv#*,"${_key}"=}"
+        printf -v "$_out_var" '%s' "${_rest%%,*}"
+        return 0
+    fi
+    printf -v "$_out_var" '%s' ""
+    return 1
+}
+
+# Decode a sub_modules / sub_commands record using the active spec version:
+#   spec v1 (legacy): 'name|description'
+#   spec v2+:         'name|opts|description'
+# Uses parameter expansion so descriptions containing or ending with '|' stay intact.
+_shgen_unpack_item() {
+    local _rec="$1" _name_var="$2" _opts_var="$3" _desc_var="$4"
+    local _name="" _opts="" _desc="" _rest=""
+    if [[ "$_rec" == *'|'* ]]; then
+        _name="${_rec%%|*}"
+        _rest="${_rec#*|}"
+        if (( ${spec_ver:-1} >= 2 )) && [[ "$_rest" == *'|'* ]]; then
+            _opts="${_rest%%|*}"
+            _desc="${_rest#*|}"
+        else
+            _desc="$_rest"
+        fi
+    else
+        _name="$_rec"
+    fi
+    printf -v "$_name_var" '%s' "$_name"
+    printf -v "$_opts_var" '%s' "$_opts"
+    printf -v "$_desc_var" '%s' "$_desc"
+}
+
+# Decode a 5-field pipe-delimited record (flags: 'name|alt|complete|opts|description',
+# positionals: 'pos|name|complete|opts|description') preserving any '|' in the final field.
+_shgen_unpack_record5() {
+    local _rec="$1" _v1="$2" _v2="$3" _v3="$4" _v4="$5" _v5="$6"
+    local _f1="" _f2="" _f3="" _f4="" _f5="" _rest="$_rec"
+    if [[ "$_rest" == *'|'* ]]; then _f1="${_rest%%|*}"; _rest="${_rest#*|}"; else _f1="$_rest"; _rest=""; fi
+    if [[ "$_rest" == *'|'* ]]; then _f2="${_rest%%|*}"; _rest="${_rest#*|}"; else _f2="$_rest"; _rest=""; fi
+    if [[ "$_rest" == *'|'* ]]; then _f3="${_rest%%|*}"; _rest="${_rest#*|}"; else _f3="$_rest"; _rest=""; fi
+    if [[ "$_rest" == *'|'* ]]; then _f4="${_rest%%|*}"; _f5="${_rest#*|}"; else _f4="$_rest"; _f5=""; fi
+    printf -v "$_v1" '%s' "$_f1"
+    printf -v "$_v2" '%s' "$_f2"
+    printf -v "$_v3" '%s' "$_f3"
+    printf -v "$_v4" '%s' "$_f4"
+    printf -v "$_v5" '%s' "$_f5"
+}
+
+# Match sub_modules / sub_commands entries against $cur and display matching rows.
 _shgen_match_items() {
     local header="$1"
     shift
     local -a display=()
-    local entry name desc line
+    local entry name item_opts desc line
     for entry in "$@"; do
-        IFS='|' read -r name desc <<< "$entry"
+        _shgen_unpack_item "$entry" name item_opts desc
         if [[ "$name" == "$cur"* ]]; then
             matched+=("$name")
             printf -v line "%${max_opt_width}s\t(%s)" "$name" "$desc"
@@ -417,7 +484,7 @@ _shgen_complete_value() {
                 _shgen_quote_reply "$reply" quoted
                 COMPREPLY+=("$quoted")
             done
-            [[ ",$opts," == *",nospace,"* ]] && compopt -o nospace 2>/dev/null
+            _shgen_has_opt "$opts" nospace && compopt -o nospace 2>/dev/null
             if (( interactive_tty && ${#raw_replies[@]} > 1 )); then
                 _shgen_emit $'\n'
                 _shgen_print_columns "${raw_replies[@]}"
@@ -427,21 +494,78 @@ _shgen_complete_value() {
     esac
 }
 
-# Print newly added wildcard completions in columns (values before flags).
+# Parse a wildcard/masquerade completion entry into name ($2) and optional
+# description ($3). Recognises tab-separated entries ("name\tdesc" or
+# "name\t(desc)") and Cobra-style space-padded descriptions ("name  (desc)").
+_shgen_parse_wildcard_item() {
+    local _item="$1" _name_var="$2" _desc_var="$3"
+    local _name="$_item" _desc=""
+    if [[ "$_item" == *$'\t'* ]]; then
+        _name="${_item%%$'\t'*}"
+        _desc="${_item#*$'\t'}"
+        _name="${_name#"${_name%%[![:space:]]*}"}"
+        _name="${_name%"${_name##*[![:space:]]}"}"
+        _desc="${_desc#"${_desc%%[![:space:]]*}"}"
+        _desc="${_desc%"${_desc##*[![:space:]]}"}"
+        if [[ "$_desc" == \(*\) ]]; then
+            _desc="${_desc#(}"
+            _desc="${_desc%)}"
+        fi
+    else
+        local _re='^([^[:space:]]+)[[:space:]]{2,}\((.+)\)$'
+        if [[ "$_item" =~ $_re ]]; then
+            _name="${BASH_REMATCH[1]}"
+            _desc="${BASH_REMATCH[2]}"
+        fi
+    fi
+    printf -v "$_name_var" '%s' "$_name"
+    printf -v "$_desc_var" '%s' "$_desc"
+}
+
+# Emit a single wildcard entry aligned to $1 columns using sh-gen's legend layout.
+_shgen_emit_aligned_wildcard() {
+    local align_w="$1" name="$2" desc="$3" line
+    if [[ -n "$desc" ]]; then
+        printf -v line "%${align_w}s\t(%s)\n" "$name" "$desc"
+    elif [[ -n "$wc_masquerade" ]]; then
+        printf -v line "%${align_w}s\t(%s)\n" "$name" "$wc_masquerade"
+    else
+        printf -v line "%${align_w}s\n" "$name"
+    fi
+    _shgen_emit "$line"
+}
+
+# Print newly added wildcard completions (values before flags), aligning entries
+# with sh-gen's legend layout whenever descriptions are present or when mixed
+# with filtered local completions.
 _shgen_print_wildcard() {
     local pre_count="$1" allow_header="$2"
-    local -a wc_values=() wc_options=()
-    local i item
+    local -a wc_val_names=() wc_val_descs=() wc_opt_names=() wc_opt_descs=()
+    local i item wc_name wc_desc has_desc=0 max_wc_len=0
     for (( i = pre_count; i < ${#COMPREPLY[@]}; i++ )); do
         item="${COMPREPLY[i]}"
         [[ -z "$item" ]] && continue
-        if [[ "$item" == -* || "$item" == \\-* ]]; then
-            wc_options+=("$item")
+        _shgen_parse_wildcard_item "$item" wc_name wc_desc
+        [[ -n "$wc_desc" ]] && has_desc=1
+        (( ${#wc_name} > max_wc_len )) && max_wc_len=${#wc_name}
+        if [[ "$wc_name" == -* || "$wc_name" == \\-* ]]; then
+            wc_opt_names+=("$wc_name")
+            wc_opt_descs+=("$wc_desc")
         else
-            wc_values+=("$item")
+            wc_val_names+=("$wc_name")
+            wc_val_descs+=("$wc_desc")
         fi
     done
-    (( ${#wc_values[@]} + ${#wc_options[@]} == 0 )) && return 0
+    (( ${#wc_val_names[@]} + ${#wc_opt_names[@]} == 0 )) && return 0
+
+    local has_local=0
+    (( ${#matched[@]} > 0 )) && has_local=1
+
+    local use_aligned=0
+    if (( has_desc )) || (( has_local && ${#cur_raw} > 0 )); then
+        use_aligned=1
+    fi
+
     if (( use_groups )) && [[ -z "$cur_raw" && $allow_header -eq 1 ]]; then
         if [[ -n "$wc_masquerade" ]]; then
             _shgen_emit $'\n'"Completion for ${wc_masquerade}:"$'\n'
@@ -449,13 +573,29 @@ _shgen_print_wildcard() {
             _shgen_emit $'\nAdditional completion:\n'
         fi
         printed=1
+    elif (( !use_aligned && has_local && printed )); then
+        _shgen_emit $'\n'
     fi
     if (( !printed )); then
         _shgen_emit $'\n'
         printed=1
     fi
-    (( ${#wc_values[@]} > 0 )) && _shgen_print_columns "${wc_values[@]}"
-    (( ${#wc_options[@]} > 0 )) && _shgen_print_columns "${wc_options[@]}"
+
+    if (( use_aligned )); then
+        local align_w="$max_opt_width"
+        if (( !has_local && max_wc_len + 2 > align_w )); then
+            align_w=$(( max_wc_len + 2 ))
+        fi
+        for (( i = 0; i < ${#wc_val_names[@]}; i++ )); do
+            _shgen_emit_aligned_wildcard "$align_w" "${wc_val_names[i]}" "${wc_val_descs[i]}"
+        done
+        for (( i = 0; i < ${#wc_opt_names[@]}; i++ )); do
+            _shgen_emit_aligned_wildcard "$align_w" "${wc_opt_names[i]}" "${wc_opt_descs[i]}"
+        done
+    else
+        (( ${#wc_val_names[@]} > 0 )) && _shgen_print_columns "${wc_val_names[@]}"
+        (( ${#wc_opt_names[@]} > 0 )) && _shgen_print_columns "${wc_opt_names[@]}"
+    fi
 }
 
 # Delegate unknown subcommands via masquerade or wildcard validation.
@@ -530,8 +670,17 @@ _shgen_wildcard() {
 }
 
 # Unified completion engine invoked by each program's _<prog>_completion().
-# Usage: _shgen_complete <var_prefix> <use_groups> <max_opt_width> <node_fn> <known_paths...>
+# Usage: _shgen_complete [--spec=N] <var_prefix> <use_groups> <max_opt_width> <node_fn> <known_paths...>
+# Legacy v1 scripts omit --spec=N and default to spec_ver=1.
 _shgen_complete() {
+    local spec_ver=1
+    while [[ "${1:-}" == --* ]]; do
+        case "$1" in
+            --spec=*) spec_ver="${1#--spec=}" ;;
+            --) shift; break ;;
+        esac
+        shift
+    done
     local var_prefix="$1" use_groups="$2" max_opt_width="$3" node_fn="$4"
     shift 4
     local -a known_paths=("$@")
@@ -580,12 +729,14 @@ _shgen_complete() {
     done
 
     # Load declarative metadata for the matched node via the per-CLI callback.
-    local node_name="" node_desc=""
+    # All node-level variables must be declared with backwards-compatible defaults
+    # here so older generated scripts that omit newer fields continue to work.
+    local node_name="" node_desc="" node_opts=""
     local mod_complete="" mod_opts=""
     local cmd_complete="" cmd_opts=""
-    local wc_complete="" wc_masquerade=""
-    local -a sub_modules=()   # 'name|description'
-    local -a sub_commands=()  # 'name|description'
+    local wc_complete="" wc_masquerade="" wc_opts=""
+    local -a sub_modules=()   # v1: 'name|description'; v2+: 'name|opts|description'
+    local -a sub_commands=()  # v1: 'name|description'; v2+: 'name|opts|description'
     local -a flags=()         # 'name|alt|complete|opts|description'
     local -a positionals=()   # 'pos|name|complete|opts|description'
 
@@ -602,7 +753,7 @@ _shgen_complete() {
     #   <PREFIX>_COM_ARG<N>  positional values after the matched path
     local part key var pos_var word entry
     local flag_part val_part f_name f_alt f_comp f_opts f_desc matched_flag
-    local p_idx p_name p_comp p_opts
+    local p_idx p_name p_comp p_opts p_desc
     local expect_value=0 expect_target="" pos_index=0
 
     for part in $context; do
@@ -635,7 +786,7 @@ _shgen_complete() {
             flag_part="${word%%=*}"
             val_part="${word#*=}"
             for entry in "${flags[@]}"; do
-                IFS='|' read -r f_name f_alt f_comp _ _ <<< "$entry"
+                _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
                 [[ -z "$f_comp" ]] && continue
                 if [[ "$flag_part" == "$f_name" || ( -n "$f_alt" && "$flag_part" == "$f_alt" ) ]]; then
                     key="${f_name:-$f_alt}"; key="${key#--}"; key="${key#-}"
@@ -653,7 +804,7 @@ _shgen_complete() {
 
         matched_flag=0
         for entry in "${flags[@]}"; do
-            IFS='|' read -r f_name f_alt f_comp _ _ <<< "$entry"
+            _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
             [[ -z "$f_comp" ]] && continue
             if [[ "$word" == "$f_name" || ( -n "$f_alt" && "$word" == "$f_alt" ) ]]; then
                 expect_value=1
@@ -671,7 +822,7 @@ _shgen_complete() {
         local "$pos_var"
         printf -v "$pos_var" '%s' "$word"
         for entry in "${positionals[@]}"; do
-            IFS='|' read -r p_idx p_name _ _ _ <<< "$entry"
+            _shgen_unpack_record5 "$entry" p_idx p_name p_comp p_opts p_desc
             if [[ "$p_idx" == "$pos_index" && -n "$p_name" ]]; then
                 key="${p_name#--}"; key="${key#-}"
                 key="${key^^}"; key="${key//[^a-zA-Z0-9_]/_}"
@@ -687,7 +838,7 @@ _shgen_complete() {
     if (( ! ${_SHGEN_LEGEND_ONLY:-0} )); then
         # 1. Flag value completion for $prev.
         for entry in "${flags[@]}"; do
-            IFS='|' read -r f_name f_alt f_comp f_opts _ <<< "$entry"
+            _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
             [[ -z "$f_comp" ]] && continue
             if [[ ( -n "$f_name" && "$prev" == "$f_name" ) || ( -n "$f_alt" && "$prev" == "$f_alt" ) ]]; then
                 _shgen_complete_value "$f_comp" "$f_opts"
@@ -699,10 +850,10 @@ _shgen_complete() {
         # 2. Positional argument completion.
         local target_pos=$((pos_index + 1)) pos_match
         for entry in "${positionals[@]}"; do
-            IFS='|' read -r p_idx p_name p_comp p_opts _ <<< "$entry"
+            _shgen_unpack_record5 "$entry" p_idx p_name p_comp p_opts p_desc
             [[ -z "$p_comp" ]] && continue
             pos_match=0
-            if [[ ",$p_opts," == *",repeat,"* ]]; then
+            if _shgen_has_opt "$p_opts" repeat; then
                 (( target_pos >= p_idx )) && pos_match=1
             else
                 (( target_pos == p_idx )) && pos_match=1
@@ -746,9 +897,9 @@ _shgen_complete() {
             local -a display=()
             local seen_i seen_word allow_arg name_hit alt_hit label line
             for entry in "${flags[@]}"; do
-                IFS='|' read -r f_name f_alt _ f_opts f_desc <<< "$entry"
+                _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
                 allow_arg=1
-                if [[ ",$f_opts," != *",repeat,"* ]]; then
+                if ! _shgen_has_opt "$f_opts" repeat; then
                     for (( seen_i = ctx_start; seen_i < cword; seen_i++ )); do
                         seen_word="${words[seen_i]}"
                         if [[ -n "$f_name" && ( "$seen_word" == "$f_name" || "$seen_word" == "$f_name"=* ) ]]; then
