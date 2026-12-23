@@ -194,6 +194,7 @@ type validationSpec struct {
 
 type itemSpec struct {
 	Name        string
+	Conditional string
 	Opts        string
 	Description string
 }
@@ -205,12 +206,15 @@ type argSpec struct {
 	Complete    string
 	NoSpace     bool
 	Repeatable  bool
+	Conditional string
 	Description string
 }
 
 type wildcardSpec struct {
-	Complete   string
-	Masquerade string
+	Complete    string
+	Masquerade  string
+	Conditional string
+	Opts        string
 }
 
 type nodeSpec struct {
@@ -219,6 +223,8 @@ type nodeSpec struct {
 	Path        string
 	Description string
 	Comment     string
+	Conditional string
+	NodeOpts    string
 	ModComplete string
 	ModNoSpace  bool
 	CmdComplete string
@@ -285,6 +291,7 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 			}
 			m.Description = ann.Description
 			m.ModComplete = ann.Complete
+			m.Conditional = ann.Conditional
 
 		case annotation.KindValidation:
 			if ann.Name == "" {
@@ -388,6 +395,7 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 			Name:        ann.Name,
 			Description: ann.Description,
 			CmdComplete: ann.Complete,
+			Conditional: ann.Conditional,
 			parent:      ann.Parent,
 			relPath:     joinSlashPath(parent.relPath, ann.Name),
 			fullPath:    joinSlashPath(parent.fullPath, ann.Name),
@@ -418,6 +426,7 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 				Position:    ann.Position,
 				Complete:    ann.Complete,
 				Repeatable:  ann.Repeatable,
+				Conditional: ann.Conditional,
 				Description: ann.Description,
 			}
 			var target *nodeSpec
@@ -437,8 +446,9 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 		case annotation.KindWildcard:
 			mod := resolveModule(ann.Parent, true)
 			mod.Wildcard = &wildcardSpec{
-				Complete:   ann.Complete,
-				Masquerade: ann.Masquerade,
+				Complete:    ann.Complete,
+				Masquerade:  ann.Masquerade,
+				Conditional: ann.Conditional,
 			}
 		}
 	}
@@ -457,6 +467,29 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 			}
 			return raw, false
 		}
+	}
+
+	resolveConditional := func(raw string) (string, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", nil
+		}
+		negated := false
+		if strings.HasPrefix(raw, "!") {
+			negated = true
+			raw = strings.TrimSpace(raw[1:])
+		}
+		if raw == "" || strings.ContainsAny(raw, ",|") {
+			return "", fmt.Errorf("invalid conditional %q", raw)
+		}
+		resolved := raw
+		if v, ok := validations[raw]; ok {
+			resolved = "_" + funcName + "_val_" + sanitizeIdent(v.Name)
+		}
+		if negated {
+			return "!" + resolved, nil
+		}
+		return resolved, nil
 	}
 
 	// Collect and merge nodes starting from unscoped root + primary root module.
@@ -528,18 +561,68 @@ func stage(annotations []annotation.Annotation, opts Options) (scriptData, error
 		if n.CmdComplete != "" {
 			n.CmdComplete, n.CmdNoSpace = resolveComplete(n.CmdComplete)
 		}
+		if n.Conditional != "" {
+			cond, err := resolveConditional(n.Conditional)
+			if err != nil {
+				return scriptData{}, err
+			}
+			n.Conditional = cond
+			n.NodeOpts = packOpts(false, false, cond)
+		}
+		for i := range n.SubModules {
+			if n.SubModules[i].Conditional != "" {
+				cond, err := resolveConditional(n.SubModules[i].Conditional)
+				if err != nil {
+					return scriptData{}, err
+				}
+				n.SubModules[i].Conditional = cond
+				n.SubModules[i].Opts = packOpts(false, false, cond)
+			}
+		}
+		for i := range n.Commands {
+			if n.Commands[i].Conditional != "" {
+				cond, err := resolveConditional(n.Commands[i].Conditional)
+				if err != nil {
+					return scriptData{}, err
+				}
+				n.Commands[i].Conditional = cond
+				n.Commands[i].Opts = packOpts(false, false, cond)
+			}
+		}
 		for i := range n.Flags {
 			if n.Flags[i].Complete != "" {
 				n.Flags[i].Complete, n.Flags[i].NoSpace = resolveComplete(n.Flags[i].Complete)
+			}
+			if n.Flags[i].Conditional != "" {
+				cond, err := resolveConditional(n.Flags[i].Conditional)
+				if err != nil {
+					return scriptData{}, err
+				}
+				n.Flags[i].Conditional = cond
 			}
 		}
 		for i := range n.Positionals {
 			if n.Positionals[i].Complete != "" {
 				n.Positionals[i].Complete, n.Positionals[i].NoSpace = resolveComplete(n.Positionals[i].Complete)
 			}
+			if n.Positionals[i].Conditional != "" {
+				cond, err := resolveConditional(n.Positionals[i].Conditional)
+				if err != nil {
+					return scriptData{}, err
+				}
+				n.Positionals[i].Conditional = cond
+			}
 		}
 		if n.Wildcard != nil {
 			n.Wildcard.Complete, _ = resolveComplete(n.Wildcard.Complete)
+			if n.Wildcard.Conditional != "" {
+				cond, err := resolveConditional(n.Wildcard.Conditional)
+				if err != nil {
+					return scriptData{}, err
+				}
+				n.Wildcard.Conditional = cond
+				n.Wildcard.Opts = packOpts(false, false, cond)
+			}
 		}
 
 		data.Nodes = append(data.Nodes, *n)
@@ -642,6 +725,7 @@ func collectNodes(path string, m *nodeSpec, out map[string]*nodeSpec) {
 		Name:        m.Name,
 		Path:        path,
 		Description: m.Description,
+		Conditional: m.Conditional,
 		ModComplete: m.ModComplete,
 		CmdComplete: m.CmdComplete,
 		Flags:       append([]argSpec(nil), m.Flags...),
@@ -652,10 +736,10 @@ func collectNodes(path string, m *nodeSpec, out map[string]*nodeSpec) {
 		n.Wildcard = &wc
 	}
 	for _, sm := range m.children {
-		n.SubModules = append(n.SubModules, itemSpec{Name: sm.Name, Description: sm.Description})
+		n.SubModules = append(n.SubModules, itemSpec{Name: sm.Name, Conditional: sm.Conditional, Description: sm.Description})
 	}
 	for _, cmd := range m.commands {
-		n.Commands = append(n.Commands, itemSpec{Name: cmd.Name, Description: cmd.Description})
+		n.Commands = append(n.Commands, itemSpec{Name: cmd.Name, Conditional: cmd.Conditional, Description: cmd.Description})
 	}
 
 	if existing, ok := out[path]; ok {
@@ -663,6 +747,9 @@ func collectNodes(path string, m *nodeSpec, out map[string]*nodeSpec) {
 		existing.Commands = append(existing.Commands, n.Commands...)
 		existing.Flags = append(existing.Flags, n.Flags...)
 		existing.Positionals = append(existing.Positionals, n.Positionals...)
+		if n.Conditional != "" {
+			existing.Conditional = n.Conditional
+		}
 		if n.ModComplete != "" {
 			existing.ModComplete = n.ModComplete
 		}
@@ -781,10 +868,10 @@ var templateFuncs = template.FuncMap{
 		return strings.Join([]string{it.Name, it.Opts, it.Description}, "|")
 	},
 	"packFlag": func(a argSpec) string {
-		return strings.Join([]string{a.Name, a.Alternate, a.Complete, packOpts(a.Repeatable, a.NoSpace), a.Description}, "|")
+		return strings.Join([]string{a.Name, a.Alternate, a.Complete, packOpts(a.Repeatable, a.NoSpace, a.Conditional), a.Description}, "|")
 	},
 	"packPositional": func(a argSpec) string {
-		return strings.Join([]string{strconv.Itoa(a.Position), a.Name, a.Complete, packOpts(a.Repeatable, a.NoSpace), a.Description}, "|")
+		return strings.Join([]string{strconv.Itoa(a.Position), a.Name, a.Complete, packOpts(a.Repeatable, a.NoSpace, a.Conditional), a.Description}, "|")
 	},
 	"indentScript": func(s string) string {
 		lines := strings.Split(s, "\n")
@@ -795,13 +882,16 @@ var templateFuncs = template.FuncMap{
 	},
 }
 
-func packOpts(repeatable, noSpace bool) string {
+func packOpts(repeatable, noSpace bool, cond string) string {
 	var opts []string
 	if repeatable {
 		opts = append(opts, "repeat")
 	}
 	if noSpace {
 		opts = append(opts, "nospace")
+	}
+	if cond != "" {
+		opts = append(opts, "cond="+cond)
 	}
 	return strings.Join(opts, ",")
 }

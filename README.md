@@ -34,10 +34,10 @@ Annotations can appear in any file — shell scripts, Go source, Python, plain t
 Annotation arguments preceded with a `?` are optional:
 
 ```
-@shgen module     ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
-@shgen command    ?parent=[parent]  ?complete=[mode]                                        [name]  [description]
-@shgen argument   ?parent=[parent]  ?complete=[mode]  ?alternate=[name]  ?position=[index]  ?repeatable=[true|false]  [name]  [description]
-@shgen wildcard   ?parent=[parent]  complete=[validation] ?masquerade=[command]
+@shgen module     ?parent=[parent]  ?complete=[mode]  ?conditional=[script]                                                      [name]  [description]
+@shgen command    ?parent=[parent]  ?complete=[mode]  ?conditional=[script]                                                      [name]  [description]
+@shgen argument   ?parent=[parent]  ?complete=[mode]  ?alternate=[name]  ?position=[index]  ?repeatable=[true|false]  ?conditional=[script]  [name]  [description]
+@shgen wildcard   ?parent=[parent]  complete=[validation] ?masquerade=[command] ?conditional=[script]
 
 @shgen validation ?option=nospace   [name]  [script]
 @shgen external                     [script]
@@ -59,11 +59,11 @@ You can optionally set `complete=` on a module to provide completion for the mod
 @shgen module complete=repos  src  A helper that accepts a repo name
 ```
 
-See [`validation`](#validation) for info on usage of the `complete=` option.
+See [`validation`](#validation) for info on usage of the `complete=` option, and [`Conditional completions`](#conditional-completions) for hiding modules dynamically with `conditional=`.
 
 ### `command`
 
-A command is a subcommand of a module. Attach it to a module with `parent=`.
+A command is a subcommand of a module. Attach it to a module with `parent=`. Use `conditional=` to show or hide the command dynamically depending on context.
 
 ```
 @shgen command parent=my-tool deploy  Build and deploy a service
@@ -150,6 +150,7 @@ Defines catch-all completion behaviour for unknown first-level commands (useful 
 - `complete=` is required and must point to a `validation` that returns wildcard candidates.
 - `parent=` should usually target your root module.
 - `masquerade=` is optional; when set, completion is delegated to the registered completion handler for that command once a wildcard candidate is selected.
+- `conditional=` is optional; when set, wildcard/masquerade completion is only enabled when the referenced check exits `0` (see [`Conditional completions`](#conditional-completions)).
 
 Example for a kubectl wrapper:
 
@@ -186,6 +187,34 @@ Then wire passthrough behaviour with `validation` + `wildcard`:
 ```
 @shgen validation kubectl-passthrough  _my_kubectl_passthrough
 @shgen wildcard  parent=my-kubectl-wrapper complete=kubectl-passthrough masquerade=kubectl
+```
+
+### Conditional completions
+
+Any `module`, `command`, `argument` (flag or positional), or `wildcard` annotation accepts an optional `conditional=<script>` option to dynamically show or hide completion results based on the current environment or command-line context.
+
+- `<script>` can reference either a named [`validation`](#validation) or an [`external`](#external) function / shell command (e.g. `conditional=_my_script` or `conditional=is-prod`).
+- Standard shell exit-code test logic applies: **exit `0`** includes/enables the item, while any **non-zero** exit status hides/skips it.
+- Prefix with `!` (e.g. `conditional=!is-prod` or `conditional=!_is_git_repo`) to invert the check (show when the script exits non-zero).
+- Conditional scripts have full read access to [validation context variables](#validation-context-variables) (`_<PROGRAM>_COM_*`, `_<PROGRAM>_ARG_*`, `_<PROGRAM>_COM_ARG<N>`) as well as `$cur`, `$prev`, `$words`, and `$cword`.
+- Each check runs in an isolated subshell with stdout/stderr suppressed (so `exit`, `cd`, or variable assignments inside a check cannot affect your shell) and is cached once per completion invocation.
+- Hiding a `module` also hides completions under its descendant commands (falling back to the parent module's `wildcard` if one is active). Conditional checks are also evaluated in `--legend` mode.
+
+```bash
+# Using an @shgen external helper function:
+# @shgen external _is_git_repo() { git rev-parse --is-inside-work-tree &>/dev/null; }
+# @shgen command parent=my-tool conditional=_is_git_repo   commit  Commit changes in the current repo
+# @shgen command parent=my-tool conditional=!_is_git_repo  init    Initialize a new repository
+
+# Using an @shgen validation with context variables:
+# @shgen validation is-prod [[ "${_MY_TOOL_ARG_ENV:-}" == "prod" ]]
+# @shgen argument parent=deploy complete=envs --env         Target environment
+# @shgen argument parent=deploy conditional=is-prod  --confirm    Require confirmation in prod
+# @shgen argument parent=deploy conditional=!is-prod --hot-reload Enable dev hot reload
+
+# Conditional wildcard passthrough (only when kubectl is installed):
+# @shgen external _has_kubectl() { command -v kubectl &>/dev/null; }
+# @shgen wildcard parent=my-tool complete=kubectl-passthrough masquerade=kubectl conditional=_has_kubectl
 ```
 
 ## Example
@@ -229,6 +258,10 @@ All `sh-gen` scripts share a single generic bash runtime engine (`_shgen_complet
 Per-CLI completion scripts are versioned against the shared runtime via `_shgen_complete --spec=<N>` (scripts generated before spec versioning default implicitly to `v1`). All pipe-delimited record types (`sub_modules`, `sub_commands`, `flags`, and `positionals`) place an extensible comma-separated `opts` column before the final free-form `description` field, and node-level variables are initialized with safe defaults in `_shgen_complete`. As a result, older generated completion scripts continue to work unmodified when `sh-gen.runtime.sh` is upgraded in place, even as new annotation options and runtime features are added.
 
 In interactive TTY shells, contextual help legends and multi-match file/value suggestions render inline below the active prompt line and return the cursor to the same prompt line above them (single unique completions complete directly inline without printing a lone suggestion below the prompt). Legends taller than the terminal viewport are truncated inline on the first `<TAB>` with a footer hint, and pressing `<TAB>` again at the same position expands the full legend in scrollable mode above the prompt. Inline output clears automatically on the next `<TAB>`, on `Enter` (via a temporary `DEBUG` trap), or on `Ctrl-C` / next prompt (via a self-reverting `PROMPT_COMMAND` hook that restores `PROMPT_COMMAND`, the `DEBUG` trap, and temporary runtime variables to their original state without modifying `PS0`). Setting `SHGEN_LEGEND_PADDING=1` adds an optional blank buffer row between the prompt and non-truncated inline legends when spare terminal height is available.
+
+#### Shell Variable Completion
+
+In any context where user data is expected — value-taking flag arguments (`complete=file`, `complete=none`, or `complete=<validation>`, both `--flag $VAR` and `--flag=$VAR`), positional arguments (including module/command `complete=` shorthands), and `wildcard` / `masquerade` completions — typing an unescaped `$` (or `${`, `${!`, `${#`) followed by legal Bash variable name characters automatically completes available variable names from your current shell. This works both unquoted and inside double quotes (`"$VAR`), supports compound expressions such as `k get pods -o custom-columns=$KCOL_NAME,$KCOL_NODE,$KCOL_VOL<TAB>`, and is skipped when `$` is backslash-escaped (`\$VAR`) or inside single quotes (`'$VAR`).
 
 When using `--install` / `-i`, `sh-gen` writes three files under `~/.config/t-l3/sh-gen/`:
 

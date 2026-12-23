@@ -308,6 +308,55 @@ _shgen_get_opt() {
     return 1
 }
 
+# Evaluate a conditional check (function/command name, optionally prefixed with '!').
+# Runs in a subshell with output suppressed so exit/cd/variable assignments cannot
+# affect the active shell. Returns 0 if the item is allowed, 1 if hidden.
+_shgen_check_cond() {
+    local _shgen_c_fn="$1"
+    [[ -z "$_shgen_c_fn" ]] && return 0
+    local _shgen_c_neg=0
+    if [[ "$_shgen_c_fn" == '!'* ]]; then
+        _shgen_c_neg=1
+        _shgen_c_fn="${_shgen_c_fn#!}"
+    fi
+    [[ -z "$_shgen_c_fn" ]] && return 0
+    local _shgen_c_rc=0 _shgen_c_cacheable=0
+    if (( ${_shgen_cond_cache_ready:-0} )) && [[ "$_shgen_c_fn" =~ ^[a-zA-Z0-9_.:/-]+$ ]]; then
+        _shgen_c_cacheable=1
+    fi
+    if (( _shgen_c_cacheable )) && [[ -n "${_shgen_cond_cache[$_shgen_c_fn]+x}" ]]; then
+        _shgen_c_rc="${_shgen_cond_cache[$_shgen_c_fn]}"
+    else
+        ( "$_shgen_c_fn" ) >/dev/null 2>&1 || _shgen_c_rc=$?
+        if (( _shgen_c_cacheable )); then
+            _shgen_cond_cache[$_shgen_c_fn]="$_shgen_c_rc"
+        fi
+    fi
+    if (( _shgen_c_neg )); then
+        (( _shgen_c_rc != 0 ))
+    else
+        (( _shgen_c_rc == 0 ))
+    fi
+}
+
+# Return 0 if an opts CSV has no cond=<fn> token or its conditional passes.
+_shgen_opts_allowed() {
+    local _shgen_o_cond=""
+    _shgen_get_opt "$1" cond _shgen_o_cond || return 0
+    _shgen_check_cond "$_shgen_o_cond"
+}
+
+# Check whether a node path's own node_opts conditional passes.
+_shgen_check_single_node() {
+    local _shgen_sn_path="$1"
+    local node_name="" node_desc="" node_opts=""
+    local mod_complete="" mod_opts="" cmd_complete="" cmd_opts=""
+    local wc_complete="" wc_masquerade="" wc_opts=""
+    local -a sub_modules=() sub_commands=() flags=() positionals=()
+    "$node_fn" "$_shgen_sn_path" || return 0
+    _shgen_opts_allowed "$node_opts"
+}
+
 # Decode a sub_modules / sub_commands record using the active spec version:
 #   spec v1 (legacy): 'name|description'
 #   spec v2+:         'name|opts|description'
@@ -357,6 +406,7 @@ _shgen_match_items() {
     for entry in "$@"; do
         _shgen_unpack_item "$entry" name item_opts desc
         if [[ "$name" == "$cur"* ]]; then
+            _shgen_opts_allowed "$item_opts" || continue
             matched+=("$name")
             printf -v line "%${max_opt_width}s\t(%s)" "$name" "$desc"
             display+=("$line")
@@ -449,9 +499,171 @@ _shgen_quote_reply() {
     fi
 }
 
+# Detect whether $1 ends with an unescaped shell variable reference in a context
+# where Bash performs variable expansion (unquoted or inside double quotes,
+# never inside single quotes or $'...' ANSI-C quotes). Supports $VAR, ${VAR,
+# ${!VAR, and ${#VAR (including empty prefix right after '$' or '${').
+# Writes:
+#   $2 = raw prefix up to and including '$' / '${' / '${!' / '${#'
+#   $3 = partial variable name after that prefix
+#   $4 = 1 if braced (${...), 0 if unbraced ($...)
+# Returns 0 if a completable variable reference is active, 1 otherwise.
+_shgen_parse_var_cur() {
+    local _raw="$1" _prefix_var="$2" _name_var="$3" _braced_var="$4"
+    [[ "$_raw" != *'$'* ]] && return 1
+
+    local _mode="" _in_var=0 _var_start=-1
+    local _i _len=${#_raw} _ch _next
+    for (( _i = 0; _i < _len; _i++ )); do
+        _ch="${_raw:_i:1}"
+        if [[ "$_mode" == "'" ]]; then
+            _in_var=0
+            [[ "$_ch" == "'" ]] && _mode=""
+        elif [[ "$_mode" == '"' ]]; then
+            if [[ "$_ch" == '\' ]]; then
+                _in_var=0
+                if (( _i + 1 < _len )); then
+                    _next="${_raw:_i+1:1}"
+                    case "$_next" in
+                        '$'|'`'|'"'|'\'|$'\n') (( _i++ )) ;;
+                    esac
+                fi
+            elif [[ "$_ch" == '"' ]]; then
+                _mode=""
+                _in_var=0
+            elif [[ "$_ch" == '$' ]]; then
+                if (( _i + 1 < _len )) && [[ "${_raw:_i+1:1}" == '{' ]]; then
+                    _in_var=2
+                    (( _i++ ))
+                    if (( _i + 1 < _len )) && [[ "${_raw:_i+1:1}" == '!' || "${_raw:_i+1:1}" == '#' ]]; then
+                        (( _i++ ))
+                    fi
+                    _var_start=$(( _i + 1 ))
+                else
+                    _in_var=1
+                    _var_start=$(( _i + 1 ))
+                fi
+            elif (( _in_var )); then
+                if (( _i == _var_start )); then
+                    [[ "$_ch" == [a-zA-Z_] ]] || _in_var=0
+                else
+                    [[ "$_ch" == [a-zA-Z0-9_] ]] || _in_var=0
+                fi
+            fi
+        else
+            if [[ "$_ch" == '\' ]]; then
+                _in_var=0
+                (( _i + 1 < _len )) && (( _i++ ))
+            elif [[ "$_ch" == "'" ]]; then
+                _mode="'"
+                _in_var=0
+            elif [[ "$_ch" == '"' ]]; then
+                _mode='"'
+                _in_var=0
+            elif [[ "$_ch" == '$' ]]; then
+                if (( _i + 1 < _len )) && [[ "${_raw:_i+1:1}" == "'" ]]; then
+                    _mode="'"
+                    _in_var=0
+                    (( _i++ ))
+                elif (( _i + 1 < _len )) && [[ "${_raw:_i+1:1}" == '{' ]]; then
+                    _in_var=2
+                    (( _i++ ))
+                    if (( _i + 1 < _len )) && [[ "${_raw:_i+1:1}" == '!' || "${_raw:_i+1:1}" == '#' ]]; then
+                        (( _i++ ))
+                    fi
+                    _var_start=$(( _i + 1 ))
+                else
+                    _in_var=1
+                    _var_start=$(( _i + 1 ))
+                fi
+            elif (( _in_var )); then
+                if (( _i == _var_start )); then
+                    [[ "$_ch" == [a-zA-Z_] ]] || _in_var=0
+                else
+                    [[ "$_ch" == [a-zA-Z0-9_] ]] || _in_var=0
+                fi
+            fi
+        fi
+    done
+
+    (( ! _in_var )) && return 1
+    printf -v "$_prefix_var" '%s' "${_raw:0:_var_start}"
+    printf -v "$_name_var" '%s' "${_raw:_var_start}"
+    printf -v "$_braced_var" '%d' "$(( _in_var == 2 ? 1 : 0 ))"
+    return 0
+}
+
+# Complete shell variable names when $cur_raw ends in an unescaped expandable
+# $VAR / ${VAR reference. Returns 0 if variable completion was handled, 1 if
+# $cur_raw is not a variable reference.
+_shgen_complete_var() {
+    local _shgen_v_opts="${1:-}"
+    local _shgen_v_prefix="" _shgen_v_name="" _shgen_v_braced=0
+    _shgen_parse_var_cur "$cur_raw" _shgen_v_prefix _shgen_v_name _shgen_v_braced || return 1
+
+    local -a _shgen_v_matches=()
+    mapfile -t _shgen_v_matches < <(
+        set -- "$_shgen_v_name"
+        shopt -u localvar_unset 2>/dev/null || true
+        unset "${!_shgen_@}" ${_shgen_ctx_vars[@]+"${_shgen_ctx_vars[@]}"} \
+            spec_ver var_prefix use_groups max_opt_width node_fn known_paths \
+            cur prev words cword orig_wordbreaks printed legend_buf interactive_tty \
+            cur_raw cur_quote i deq_word context unrecognized ctx_start p next_path found \
+            node_name node_desc node_opts mod_complete mod_opts cmd_complete cmd_opts \
+            wc_complete wc_masquerade wc_opts sub_modules sub_commands flags positionals \
+            suppress_local matched part key var pos_var word entry flag_part val_part \
+            f_name f_alt f_comp f_opts f_desc matched_flag \
+            p_idx p_name p_comp p_opts p_desc \
+            expect_value expect_target pos_index target_pos pos_match \
+            mode opts pre_count 2>/dev/null || true
+        compgen -v -- "$1"
+    )
+
+    local _shgen_v_reply_prefix="$_shgen_v_prefix"
+    local _shgen_v_suffix=""
+    (( _shgen_v_braced )) && _shgen_v_suffix='}'
+
+    if [[ "$cur_quote" == '"' && "$cur_raw" == \"* ]]; then
+        _shgen_v_reply_prefix="${_shgen_v_reply_prefix#\"}"
+    elif [[ "$orig_wordbreaks" == *:* && "$_shgen_v_reply_prefix" == *:* ]]; then
+        _shgen_v_reply_prefix="${_shgen_v_reply_prefix##*:}"
+    fi
+
+    COMPREPLY=()
+    local _shgen_v_item
+    for _shgen_v_item in "${_shgen_v_matches[@]}"; do
+        COMPREPLY+=("${_shgen_v_reply_prefix}${_shgen_v_item}${_shgen_v_suffix}")
+    done
+
+    if [[ "$cur_quote" == '"' || "$prev" == "=" ]] || \
+       _shgen_has_opt "$_shgen_v_opts" nospace || \
+       [[ "$_shgen_v_prefix" != '$' && "$_shgen_v_prefix" != '${' && "$_shgen_v_prefix" != '${!' && "$_shgen_v_prefix" != '${#' ]]; then
+        compopt -o nospace 2>/dev/null
+    fi
+
+    if (( interactive_tty && ${#_shgen_v_matches[@]} > 1 )); then
+        local -a _shgen_v_disp=()
+        local _shgen_v_dp='$'
+        if (( _shgen_v_braced )); then
+            _shgen_v_dp='$'"${_shgen_v_prefix##*'$'}"
+        fi
+        for _shgen_v_item in "${_shgen_v_matches[@]}"; do
+            _shgen_v_disp+=("${_shgen_v_dp}${_shgen_v_item}${_shgen_v_suffix}")
+        done
+        _shgen_emit $'\n'
+        _shgen_print_columns "${_shgen_v_disp[@]}"
+        printed=1
+    fi
+    return 0
+}
+
 # Complete a value using "file", "none", or a validation function name.
+# Automatically completes shell variables when $cur_raw ends in an unescaped '$'.
 _shgen_complete_value() {
     local mode="$1" opts="${2:-}"
+    if _shgen_complete_var "$opts"; then
+        return 0
+    fi
     case "$mode" in
         file)
             compopt -o filenames 2>/dev/null
@@ -600,6 +812,9 @@ _shgen_print_wildcard() {
 
 # Delegate unknown subcommands via masquerade or wildcard validation.
 _shgen_wildcard() {
+    if (( ! ${_SHGEN_LEGEND_ONLY:-0} )) && _shgen_complete_var; then
+        return 0
+    fi
     local pre_count=${#COMPREPLY[@]}
 
     # Prefer masqueraded completion first (e.g. kubectl) for deeper paths.
@@ -742,12 +957,7 @@ _shgen_complete() {
 
     "$node_fn" "$context" || return 0
 
-    local suppress_local=0
-    if (( unrecognized )) && [[ -n "$wc_complete" || -n "$wc_masquerade" ]]; then
-        suppress_local=1
-    fi
-
-    # Populate local context variables for validation scripts:
+    # Populate local context variables for validation and conditional scripts:
     #   <PREFIX>_COM_<NAME>  matched command/module path tokens
     #   <PREFIX>_ARG_<NAME>  parsed flag and named positional values
     #   <PREFIX>_COM_ARG<N>  positional values after the matched path
@@ -755,12 +965,14 @@ _shgen_complete() {
     local flag_part val_part f_name f_alt f_comp f_opts f_desc matched_flag
     local p_idx p_name p_comp p_opts p_desc
     local expect_value=0 expect_target="" pos_index=0
+    local -a _shgen_ctx_vars=()
 
     for part in $context; do
         key="${part^^}"; key="${key//[^a-zA-Z0-9_]/_}"
         var="${var_prefix}_COM_${key}"
         local "$var"
         printf -v "$var" '%s' "$part"
+        _shgen_ctx_vars+=("$var")
     done
 
     for (( i = ctx_start; i < cword; i++ )); do
@@ -774,6 +986,7 @@ _shgen_complete() {
                     var="${var_prefix}_ARG_${key}"
                     local "$var"
                     printf -v "$var" '%s' "$word"
+                    _shgen_ctx_vars+=("$var")
                 fi
             fi
             expect_target=""
@@ -795,6 +1008,7 @@ _shgen_complete() {
                         var="${var_prefix}_ARG_${key}"
                         local "$var"
                         printf -v "$var" '%s' "$val_part"
+                        _shgen_ctx_vars+=("$var")
                     fi
                     break
                 fi
@@ -821,29 +1035,110 @@ _shgen_complete() {
         pos_var="${var_prefix}_COM_ARG${pos_index}"
         local "$pos_var"
         printf -v "$pos_var" '%s' "$word"
+        _shgen_ctx_vars+=("$pos_var")
         for entry in "${positionals[@]}"; do
             _shgen_unpack_record5 "$entry" p_idx p_name p_comp p_opts p_desc
             if [[ "$p_idx" == "$pos_index" && -n "$p_name" ]]; then
+                _shgen_opts_allowed "$p_opts" || continue
                 key="${p_name#--}"; key="${key#-}"
                 key="${key^^}"; key="${key//[^a-zA-Z0-9_]/_}"
                 if [[ -n "$key" ]]; then
                     var="${var_prefix}_ARG_${key}"
                     local "$var"
                     printf -v "$var" '%s' "$word"
+                    _shgen_ctx_vars+=("$var")
                 fi
             fi
         done
     done
 
+    # Context variables are now finalized; enable per-invocation conditional caching.
+    local -A _shgen_cond_cache=()
+    local _shgen_cond_cache_ready=1
+
+    # Evaluate conditional checks along the matched node path (root -> ancestors -> current).
+    # If a node along the path is hidden, suppress its completions (falling back to the
+    # immediate passing parent's wildcard if one is active).
+    local _shgen_fail_parent="" _shgen_node_hidden=0
+    if [[ -n "$context" ]]; then
+        if ! _shgen_check_single_node ""; then
+            _shgen_node_hidden=1
+        else
+            local -a _shgen_ctx_parts=()
+            IFS=' ' read -r -a _shgen_ctx_parts <<< "$context"
+            local _shgen_anc="" _shgen_prev_anc="" _shgen_pi
+            for (( _shgen_pi = 0; _shgen_pi < ${#_shgen_ctx_parts[@]} - 1; _shgen_pi++ )); do
+                _shgen_prev_anc="$_shgen_anc"
+                _shgen_anc="${_shgen_anc:+${_shgen_anc} }${_shgen_ctx_parts[_shgen_pi]}"
+                if ! _shgen_check_single_node "$_shgen_anc"; then
+                    _shgen_node_hidden=2
+                    _shgen_fail_parent="$_shgen_prev_anc"
+                    break
+                fi
+            done
+            if (( !_shgen_node_hidden )) && ! _shgen_opts_allowed "$node_opts"; then
+                _shgen_node_hidden=2
+                _shgen_fail_parent="$_shgen_anc"
+            fi
+        fi
+    else
+        if ! _shgen_opts_allowed "$node_opts"; then
+            _shgen_node_hidden=1
+        fi
+    fi
+
+    if (( _shgen_node_hidden )); then
+        if (( _shgen_node_hidden == 2 )); then
+            node_name=""; node_desc=""; node_opts=""
+            mod_complete=""; mod_opts=""; cmd_complete=""; cmd_opts=""
+            wc_complete=""; wc_masquerade=""; wc_opts=""
+            sub_modules=(); sub_commands=(); flags=(); positionals=()
+            if "$node_fn" "$_shgen_fail_parent" && [[ -n "$wc_complete" || -n "$wc_masquerade" ]] && _shgen_opts_allowed "$wc_opts"; then
+                context="$_shgen_fail_parent"
+                local suppress_local=1
+                local -a matched=()
+                _shgen_wildcard
+            fi
+        fi
+        _shgen_finish_interactive
+        return 0
+    fi
+
+    if [[ -n "$wc_complete" || -n "$wc_masquerade" ]] && ! _shgen_opts_allowed "$wc_opts"; then
+        wc_complete=""
+        wc_masquerade=""
+    fi
+
+    local suppress_local=0
+    if (( unrecognized )) && [[ -n "$wc_complete" || -n "$wc_masquerade" ]]; then
+        suppress_local=1
+    fi
+
     if (( ! ${_SHGEN_LEGEND_ONLY:-0} )); then
-        # 1. Flag value completion for $prev.
+        # 1. Flag value completion for $prev (space-separated `--flag val`,
+        #    wordbreak-split `--flag=val`, or single-word `--flag=val`).
+        local _shgen_flag_tok="$prev" _shgen_flag_eq_single=0
+        if [[ "$prev" == "=" && $cword -ge 2 ]]; then
+            _shgen_flag_tok="${words[cword-2]}"
+        elif [[ "$cur_raw" == -*=* ]]; then
+            _shgen_flag_tok="${cur_raw%%=*}"
+            _shgen_flag_eq_single=1
+        fi
         for entry in "${flags[@]}"; do
             _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
             [[ -z "$f_comp" ]] && continue
-            if [[ ( -n "$f_name" && "$prev" == "$f_name" ) || ( -n "$f_alt" && "$prev" == "$f_alt" ) ]]; then
-                _shgen_complete_value "$f_comp" "$f_opts"
-                _shgen_finish_interactive
-                return 0
+            if [[ ( -n "$f_name" && "$_shgen_flag_tok" == "$f_name" ) || ( -n "$f_alt" && "$_shgen_flag_tok" == "$f_alt" ) ]]; then
+                _shgen_opts_allowed "$f_opts" || continue
+                if (( _shgen_flag_eq_single )); then
+                    if _shgen_complete_var "$f_opts"; then
+                        _shgen_finish_interactive
+                        return 0
+                    fi
+                else
+                    _shgen_complete_value "$f_comp" "$f_opts"
+                    _shgen_finish_interactive
+                    return 0
+                fi
             fi
         done
 
@@ -851,7 +1146,6 @@ _shgen_complete() {
         local target_pos=$((pos_index + 1)) pos_match
         for entry in "${positionals[@]}"; do
             _shgen_unpack_record5 "$entry" p_idx p_name p_comp p_opts p_desc
-            [[ -z "$p_comp" ]] && continue
             pos_match=0
             if _shgen_has_opt "$p_opts" repeat; then
                 (( target_pos >= p_idx )) && pos_match=1
@@ -859,9 +1153,15 @@ _shgen_complete() {
                 (( target_pos == p_idx )) && pos_match=1
             fi
             if (( !expect_value && pos_match )) && [[ "$cur_raw" != -* ]]; then
-                _shgen_complete_value "$p_comp" "$p_opts"
-                _shgen_finish_interactive
-                return 0
+                _shgen_opts_allowed "$p_opts" || continue
+                if [[ -n "$p_comp" ]]; then
+                    _shgen_complete_value "$p_comp" "$p_opts"
+                    _shgen_finish_interactive
+                    return 0
+                elif _shgen_complete_var "$p_opts"; then
+                    _shgen_finish_interactive
+                    return 0
+                fi
             fi
         done
 
@@ -898,6 +1198,11 @@ _shgen_complete() {
             local seen_i seen_word allow_arg name_hit alt_hit label line
             for entry in "${flags[@]}"; do
                 _shgen_unpack_record5 "$entry" f_name f_alt f_comp f_opts f_desc
+                name_hit=0; alt_hit=0
+                [[ -n "$f_name" && "$f_name" == "$cur"* ]] && name_hit=1
+                [[ -n "$f_alt" && "$f_alt" == "$cur"* ]] && alt_hit=1
+                (( !name_hit && !alt_hit )) && continue
+
                 allow_arg=1
                 if ! _shgen_has_opt "$f_opts" repeat; then
                     for (( seen_i = ctx_start; seen_i < cword; seen_i++ )); do
@@ -911,11 +1216,7 @@ _shgen_complete() {
                     done
                 fi
                 (( !allow_arg )) && continue
-
-                name_hit=0; alt_hit=0
-                [[ -n "$f_name" && "$f_name" == "$cur"* ]] && name_hit=1
-                [[ -n "$f_alt" && "$f_alt" == "$cur"* ]] && alt_hit=1
-                (( !name_hit && !alt_hit )) && continue
+                _shgen_opts_allowed "$f_opts" || continue
 
                 (( name_hit )) && matched+=("$f_name")
                 (( alt_hit )) && matched+=("$f_alt")

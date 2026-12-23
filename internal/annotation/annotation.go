@@ -2,12 +2,12 @@
 //
 // Supported annotations (each starts with @shgen on any line; trailing '\'
 // continues an annotation onto the following line):
-//   - module     [parent=P] [complete=M]                                              <name> [description]
-//   - command    [parent=P] [complete=M]                                              <name> [description]
-//   - argument   [parent=P] [complete=M] [alternate=A] [position=N] [repeatable=bool] <name> [description]
-//   - wildcard   [parent=P] [complete=V] [masquerade=CMD]
-//   - validation [option=nospace]                                                     <name> <script>
-//   - external                                                                        <script>
+//   - module     [parent=P] [complete=M] [conditional=C]                                              <name> [description]
+//   - command    [parent=P] [complete=M] [conditional=C]                                              <name> [description]
+//   - argument   [parent=P] [complete=M] [alternate=A] [position=N] [repeatable=bool] [conditional=C] <name> [description]
+//   - wildcard   [parent=P] [complete=V] [masquerade=CMD] [conditional=C]
+//   - validation [option=nospace]                                                                     <name> <script>
+//   - external                                                                                        <script>
 //
 // Option keys may optionally carry a leading '?' (e.g. ?parent=foo).
 package annotation
@@ -44,6 +44,7 @@ type Annotation struct {
 	Alternate   string // optional alternate= (short/alternate flag name)
 	Position    int    // optional position= (1-based positional argument index)
 	Repeatable  bool   // optional repeatable= (argument; default false)
+	Conditional string // optional conditional= (validation/external check; leading '!' negates)
 	NoSpace     bool   // optional option=nospace (validation)
 	Masquerade  string // optional masquerade= (wildcard)
 	Script      string // shell script body (validation or external; may be multi-line)
@@ -58,9 +59,10 @@ var (
 		"complete":   optRe("complete"),
 		"validate":   optRe("validate"),
 		"alternate":  optRe("alternate"),
-		"position":   optRe("position"),
-		"repeatable": optRe("repeatable"),
-		"masquerade": optRe("masquerade"),
+		"position":    optRe("position"),
+		"repeatable":  optRe("repeatable"),
+		"conditional": optRe("conditional"),
+		"masquerade":  optRe("masquerade"),
 	}
 	commentPrefixes = []string{"//", "/*", "--", "#", "*", ";"}
 )
@@ -181,13 +183,21 @@ func parse(raw string) (Annotation, error) {
 		rest = collapseWhitespaceLines(rest)
 		ann.Parent, rest = extractOpt(rest, "parent")
 		ann.Complete, rest = extractOpt(rest, "complete")
-		ann.Masquerade, _ = extractOpt(rest, "masquerade")
+		ann.Masquerade, rest = extractOpt(rest, "masquerade")
+		ann.Conditional, _ = extractOpt(rest, "conditional")
+		if err := validateConditional(ann.Conditional); err != nil {
+			return Annotation{}, err
+		}
 		return ann, nil
 
 	case KindModule, KindCommand:
 		rest = collapseWhitespaceLines(rest)
 		ann.Parent, rest = extractOpt(rest, "parent")
 		ann.Complete, rest = extractOpt(rest, "complete")
+		ann.Conditional, rest = extractOpt(rest, "conditional")
+		if err := validateConditional(ann.Conditional); err != nil {
+			return Annotation{}, err
+		}
 		ann.Name, ann.Description = splitFirstToken(rest)
 		if ann.Name == "" {
 			return Annotation{}, fmt.Errorf("%s annotation requires a name", ann.Kind)
@@ -205,6 +215,10 @@ func parse(raw string) (Annotation, error) {
 			ann.Complete = validate
 		}
 		ann.Alternate, rest = extractOpt(rest, "alternate")
+		ann.Conditional, rest = extractOpt(rest, "conditional")
+		if err := validateConditional(ann.Conditional); err != nil {
+			return Annotation{}, err
+		}
 
 		if posStr, next := extractOpt(rest, "position"); posStr != "" {
 			n, err := strconv.Atoi(posStr)
@@ -283,4 +297,15 @@ func parseBool(s string) (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid boolean value %q", s)
 	}
+}
+
+func validateConditional(cond string) error {
+	if cond == "" {
+		return nil
+	}
+	target := strings.TrimPrefix(cond, "!")
+	if target == "" || strings.ContainsAny(target, ",|") {
+		return fmt.Errorf("invalid conditional %q", cond)
+	}
+	return nil
 }

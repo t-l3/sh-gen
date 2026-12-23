@@ -203,3 +203,48 @@ func TestScan_MultilineContinuations(t *testing.T) {
 		t.Fatalf("escaped trailing backslash incorrectly consumed next line: %#v / %#v", anns[3], anns[4])
 	}
 }
+
+func TestScan_ConditionalOption_AllCompletionKinds(t *testing.T) {
+	src := strings.Join([]string{
+		`# @` + `shgen module ?conditional=_has_root my-tool Root tool`,
+		`# @` + `shgen module parent=my-tool conditional=is-admin admin Admin tools`,
+		`# @` + `shgen command parent=my-tool conditional=_is_git_repo commit Commit changes`,
+		`# @` + `shgen command parent=my-tool conditional=!is-git-repo init Initialize repo`,
+		`# @` + `shgen argument parent=commit conditional=is-prod alternate=-f --force Force commit`,
+		`# @` + `shgen argument parent=commit position=1 conditional=_has_targets target Target name`,
+		`# @` + `shgen wildcard parent=my-tool complete=pass masquerade=kubectl conditional=_has_kubectl`,
+		// Invalid conditionals should be silently skipped by Scan.
+		`# @` + `shgen command parent=my-tool conditional=! bad1 Empty negation`,
+		`# @` + `shgen command parent=my-tool conditional=a,b bad2 Comma in conditional`,
+		`# @` + `shgen command parent=my-tool conditional=a|b bad3 Pipe in conditional`,
+	}, "\n")
+
+	anns, err := Scan(strings.NewReader(src), "cond.sh")
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if len(anns) != 7 {
+		t.Fatalf("expected 7 valid annotations, got %d: %#v", len(anns), anns)
+	}
+
+	checks := []struct {
+		idx  int
+		kind Kind
+		name string
+		cond string
+	}{
+		{0, KindModule, "my-tool", "_has_root"},
+		{1, KindModule, "admin", "is-admin"},
+		{2, KindCommand, "commit", "_is_git_repo"},
+		{3, KindCommand, "init", "!is-git-repo"},
+		{4, KindArgument, "--force", "is-prod"},
+		{5, KindArgument, "target", "_has_targets"},
+		{6, KindWildcard, "", "_has_kubectl"},
+	}
+	for _, tc := range checks {
+		got := anns[tc.idx]
+		if got.Kind != tc.kind || got.Name != tc.name || got.Conditional != tc.cond {
+			t.Fatalf("ann[%d] = %#v, want kind=%q name=%q conditional=%q", tc.idx, got, tc.kind, tc.name, tc.cond)
+		}
+	}
+}

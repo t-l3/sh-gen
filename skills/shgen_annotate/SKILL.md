@@ -281,12 +281,12 @@ Keep validations tiny, safe, and easy for any maintainer to read at a glance:
 ## `@shgen` Annotation Quick Reference
 
 ```text
-@shgen module     [parent=P] [complete=M]                                              <name> [description]
-@shgen command    [parent=P] [complete=M]                                              <name> [description]
-@shgen argument   [parent=P] [complete=M] [alternate=A] [position=N] [repeatable=bool] <name> [description]
-@shgen wildcard   [parent=P] complete=<validation> [masquerade=<command>]
-@shgen validation [option=nospace]                                                     <name> <script>
-@shgen external                                                                        <script>
+@shgen module     [parent=P] [complete=M] [conditional=C]                                              <name> [description]
+@shgen command    [parent=P] [complete=M] [conditional=C]                                              <name> [description]
+@shgen argument   [parent=P] [complete=M] [alternate=A] [position=N] [repeatable=bool] [conditional=C] <name> [description]
+@shgen wildcard   [parent=P] complete=<validation> [masquerade=<command>] [conditional=C]
+@shgen validation [option=nospace]                                                                     <name> <script>
+@shgen external                                                                                        <script>
 ```
 
 ### Key Rules & Gotchas
@@ -309,6 +309,12 @@ Keep validations tiny, safe, and easy for any maintainer to read at a glance:
   descriptive `<name>`. Set `repeatable=true` if repeatable. (Setting
   `complete=` directly on a `module` or `command` is a shorthand for completing
   its first positional argument.)
+- **Conditional completions**: Add `conditional=<script>` (or
+  `conditional=!<script>` to invert) on `module`, `command`, `argument`, or
+  `wildcard` to hide/show items dynamically based on the exit status (`0` =
+  show, non-zero = hide) of a `validation` or `external` function/command.
+  Conditional checks run in a subshell with access to context variables and are
+  cached per completion invocation.
 - **Validation runtime variables**:
   - `$cur`, `$prev`, `$words`, `$cword` — standard Bash completion state.
   - `_<PROG>_COM_<NAME>` — matched module/command token (`<PROG>` is the

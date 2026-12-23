@@ -48,6 +48,9 @@ _{{ .FuncName }}_node() {
             {{- if .Description }}
             node_desc={{ bashQuote .Description }}
             {{- end }}
+            {{- if .NodeOpts }}
+            node_opts={{ bashQuote .NodeOpts }}
+            {{- end }}
             {{- if .ModComplete }}
             mod_complete={{ bashQuote .ModComplete }}{{ if .ModNoSpace }}; mod_opts='nospace'{{ end }}
             {{- end }}
@@ -86,6 +89,9 @@ _{{ .FuncName }}_node() {
             wc_complete={{ bashQuote .Wildcard.Complete }}
             {{- if .Wildcard.Masquerade }}
             wc_masquerade={{ bashQuote .Wildcard.Masquerade }}
+            {{- end }}
+            {{- if .Wildcard.Opts }}
+            wc_opts={{ bashQuote .Wildcard.Opts }}
             {{- end }}
             {{- end }}
             ;;

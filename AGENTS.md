@@ -81,7 +81,7 @@ _shgen_complete --spec=2 '_<UPPER>' <use_groups> <max_opt_width> _<func>_node <k
 
 ### 4.3 Pipe-Delimited Record Formats
 All packed arrays in `_<prog>_node()` follow two strict invariants:
-1. **Extensible `opts` comes BEFORE `description`**, encoded as a comma-separated list of boolean flags (`repeat`, `nospace`, ...) and/or `key=value` tokens (`group=ops`, `hint=FILE`, ...).
+1. **Extensible `opts` comes BEFORE `description`**, encoded as a comma-separated list of boolean flags (`repeat`, `nospace`, ...) and/or `key=value` tokens (`cond=_fn`, `cond=!_fn`, `group=ops`, `hint=FILE`, ...).
 2. **`description` is ALWAYS the final field**, so free-form descriptions containing `|` (including trailing `|`) never split or corrupt parsing.
 
 | Array | Spec v1 (legacy) | Spec v2 (current) | Decoder in `runtime.bash` |
@@ -117,12 +117,14 @@ Follow this decision table whenever adding new features:
    - Suppresses below-prompt output when Readline is completing a single unique match (`${#COMPREPLY[@]} == 1`) and clears any stale legend inline.
    - Uses a temporary `DEBUG` trap (cleared on command execution) + self-reverting `PROMPT_COMMAND` hook (handles `unset`, empty string, string, and array `PROMPT_COMMAND`, preserves `$?`, restores any pre-existing `DEBUG` trap, and **never modifies `PS0`**).
    - Optional padding line below the prompt is off by default and toggled at runtime via `SHGEN_LEGEND_PADDING=1` (or `true`), applied only when the legend is not truncated and `total_rows < max_rows`.
-4. **Wildcard & masquerade formatting**:
+4. **Conditional evaluation**: `_shgen_check_cond` evaluates `cond=<fn>` / `cond=!<fn>` tokens (on `sub_modules`, `sub_commands`, `flags`, `positionals`, `node_opts`, and `wc_opts`) in an isolated subshell with stdout/stderr suppressed (`( "$_shgen_c_fn" ) >/dev/null 2>&1`) and caches results per `_shgen_complete` invocation in a local associative array once context variables are finalized. Never run conditional checks via `eval` or directly in the user's shell (where `exit` or `cd` would terminate/corrupt the session).
+5. **Shell variable completion**: `_shgen_parse_var_cur` and `_shgen_complete_var` detect unescaped expandable `$VAR` / `${VAR` / `${!VAR` / `${#VAR` suffixes (unquoted or inside double quotes, never inside single quotes or `$'...'`, without `eval`) for value-taking flags (space-separated and `=`), positional arguments, module/command `complete=`, and `wildcard`/`masquerade` completions. `compgen -v` runs in a subshell with internal `_shgen_*`, tracked `_shgen_ctx_vars`, and `_shgen_complete` locals unset (with `shopt -u localvar_unset` so shadowed user globals remain visible).
+6. **Wildcard & masquerade formatting**:
    - `_shgen_parse_wildcard_item` recognises Cobra-style descriptions (`name  (desc)`) and tab-separated descriptions (`name\tdesc` or `name\t(desc)`), while avoiding false positives on filenames containing a single space before `(`.
    - `_shgen_print_wildcard` aligns wildcard entries with `sh-gen`'s `%${align_w}s\t(%s)` layout whenever descriptions are present or when filtering mixed local + wildcard results (falling back to `(${wc_masquerade})` when a masqueraded entry has no description), while keeping a compact multi-column grid on unfiltered plain wildcard lists.
    - Never mutate `COMPREPLY` entries during legend formatting—only format what is passed to `_shgen_emit`.
-5. **Pure-Go legend parity**: When changing top-level legend layout in `runtime.bash`, keep `renderTopLevelLegend` in `internal/generator/generator.go` in sync (`TestRun_WithoutBash_FallsBackToPureGoLegend` verifies byte-for-byte parity between Bash and Go rendering).
-6. **Keep `sh-gen`'s own annotations updated**: Whenever CLI flags in `main.go` change, update the `@shgen` annotations at the top of `main.go` and `README.md`.
+7. **Pure-Go legend parity**: When changing top-level legend layout in `runtime.bash`, keep `renderTopLevelLegend` in `internal/generator/generator.go` in sync (`TestRun_WithoutBash_FallsBackToPureGoLegend` verifies byte-for-byte parity between Bash and Go rendering).
+8. **Keep `sh-gen`'s own annotations updated**: Whenever CLI flags in `main.go` change, update the `@shgen` annotations at the top of `main.go` and `README.md`.
 
 ---
 
