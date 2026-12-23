@@ -1,4 +1,4 @@
-name: Build and Publish Docker Image
+name: Build and Release
 
 on:
   push:
@@ -182,3 +182,72 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    name: Build & Publish Binaries
+    needs: [test, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build release binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          targets=(
+            "linux/amd64"
+            "linux/arm64"
+            "linux/386"
+            "darwin/amd64"
+            "darwin/arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            out="dist/sh-gen-${goos}-${goarch}"
+            echo "Building ${out} (version=${VERSION})..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath \
+                -ldflags="-s -w -X github.com/t-l3/sh-gen/internal/generator.Version=${VERSION}" \
+                -o "${out}" .
+          done
+
+          # Smoke-test native linux/amd64 binary and verify embedded runtime version.
+          smoke_out="$(./dist/sh-gen-linux-amd64 -q main.go)"
+          if [[ "${VERSION}" == "dev" ]]; then
+            grep -Eq "_shgen_runtime_ver='dev\+[0-9a-f]{8}'" <<< "${smoke_out}"
+          else
+            grep -Fq "_shgen_runtime_ver='${VERSION}'" <<< "${smoke_out}"
+          fi
+
+          (cd dist && sha256sum sh-gen-* > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && needs.version.outputs.semver != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" dist/* --clobber
+          else
+            gh release create "${VERSION}" dist/* \
+              --title "${VERSION}" \
+              --generate-notes
+          fi

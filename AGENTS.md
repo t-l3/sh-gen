@@ -31,7 +31,7 @@ Core design principles:
 | `internal/generator/completion_test.go` | Tests for completion resolution order, repeatable positionals, `file`/`nospace` options, quoting/escaping, and context variables. |
 | `internal/generator/cd_search_test.go` | End-to-end tests for `.dev/cd-search.sh`. |
 | `.dev/` | Real-world annotated examples (`k`, `cd-search.sh`, `example.txt`, `regen-all.sh`) used for manual and automated testing. |
-| `Dockerfile` & `.github/workflows/docker.yml` | Multi-arch scratch container build injecting `internal/generator.Version` via `-ldflags`. |
+| `Dockerfile` & `.github/workflows/docker.yml` | Multi-arch scratch container build and cross-compiled binary GitHub Releases (`linux/amd64`, `linux/arm64`, `linux/386`, `darwin/amd64`, `darwin/arm64`) injecting `internal/generator.Version` via `-ldflags`. |
 
 ---
 
